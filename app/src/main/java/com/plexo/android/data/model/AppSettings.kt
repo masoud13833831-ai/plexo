@@ -7,8 +7,8 @@ enum class ThemeMode(val label: String) {
 }
 
 data class AppSettings(
-    val balancingMode: BalancingMode = BalancingMode.WEIGHTED,
-    val wifiWeightPercent: Int = 60,
+    val balancingMode: BalancingMode = BalancingMode.AUTO_SPEED,
+    val wifiWeightPercent: Int = 50,
     val proxyPort: Int = 10808,
     val parallelStreams: Int = 6,
     val chunkSizeKb: Int = 1024,

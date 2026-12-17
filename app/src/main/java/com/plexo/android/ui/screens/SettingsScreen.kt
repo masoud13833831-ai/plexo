@@ -75,7 +75,7 @@ fun SettingsScreen(viewModel: PlexoViewModel) {
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Interface Weight Split",
+                    text = "Interface Weight Split (Optional Cap)",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Row(
@@ -106,10 +106,10 @@ fun SettingsScreen(viewModel: PlexoViewModel) {
                     steps = 19
                 )
                 Text(
-                    text = if (settings.balancingMode == BalancingMode.WEIGHTED) {
-                        "Active immediately on Proxy & Downloader (Weighted mode)"
-                    } else {
-                        "Moving this slider automatically switches to Weighted mode"
+                    text = when (settings.balancingMode) {
+                        BalancingMode.AUTO_SPEED -> "Default is Auto Max-Speed (Work-Stealing): each network downloads at 100% speed with no throttling. Drag slider only if you want to cap Cellular by ratio."
+                        BalancingMode.WEIGHTED -> "Weighted cap active immediately on Proxy & Downloader."
+                        else -> "Current mode: ${settings.balancingMode.label}. Moving this slider switches to Weighted mode."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -130,7 +130,7 @@ fun SettingsScreen(viewModel: PlexoViewModel) {
                 )
 
                 Text(
-                    text = "Parallel streams: ${settings.parallelStreams}",
+                    text = "Total parallel streams: ${settings.parallelStreams}",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Slider(

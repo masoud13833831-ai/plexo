@@ -6,9 +6,9 @@ enum class NetworkInterfaceType(val label: String) {
 }
 
 enum class BalancingMode(val label: String, val shortLabel: String) {
+    AUTO_SPEED("Auto Max-Speed (Work-Stealing)", "Max-Speed"),
     WEIGHTED("Weighted Split", "Weighted"),
     ROUND_ROBIN("Round-Robin", "Round-Robin"),
-    AUTO_SPEED("Auto-Speed", "Auto-Speed"),
     WIFI_ONLY("Wi-Fi Only", "Wi-Fi"),
     CELLULAR_ONLY("Cellular Only", "Cellular")
 }

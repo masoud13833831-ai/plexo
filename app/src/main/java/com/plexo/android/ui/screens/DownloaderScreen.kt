@@ -67,9 +67,9 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
     var urlInput by rememberSaveable { mutableStateOf("") }
 
     val targetLabel = when (settings.balancingMode) {
+        BalancingMode.AUTO_SPEED -> "Auto Max-Speed (Work-Stealing)"
         BalancingMode.WEIGHTED -> "Target: ${settings.wifiWeightPercent}% Wi-Fi / ${settings.cellularWeightPercent}% Data"
         BalancingMode.ROUND_ROBIN -> "Target: 50% Wi-Fi / 50% Data (Round-Robin)"
-        BalancingMode.AUTO_SPEED -> "Target: Auto-Speed (dynamic)"
         BalancingMode.WIFI_ONLY -> "Target: 100% Wi-Fi"
         BalancingMode.CELLULAR_ONLY -> "Target: 100% Data"
     }
@@ -165,6 +165,11 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
 
         // Progress & Breakdown Card
         if (task.status != DownloadStatus.IDLE) {
+            val doneWifi = task.chunks.count { it.completedByInterface == NetworkInterfaceType.WIFI }
+            val doneCell = task.chunks.count { it.completedByInterface == NetworkInterfaceType.CELLULAR }
+            val actualWifiPct = (task.wifiShareFraction * 100).toInt()
+            val actualCellPct = if (task.downloadedBytes > 0L) 100 - actualWifiPct else 0
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(20.dp),
@@ -188,7 +193,7 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                             Text(
                                 text = buildString {
                                     append(task.status.name)
-                                    if (task.supportsRange) append(" • Multi-Range") else if (task.status != DownloadStatus.PROBING) append(" • Single Stream")
+                                    if (task.supportsRange) append(" • Work-Stealing Queue") else if (task.status != DownloadStatus.PROBING) append(" • Single Stream")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -232,15 +237,32 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                         )
                     }
 
-                    // Target vs Actual ratio comparison
-                    val actualWifiPct = (task.wifiShareFraction * 100).toInt()
-                    val actualCellPct = if (task.downloadedBytes > 0L) 100 - actualWifiPct else 0
+                    // Active worker activity per interface
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
                             .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Wi-Fi: ${task.wifiActiveWorkers} workers · $doneWifi chunks",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = WifiCyan
+                        )
+                        Text(
+                            text = "Data: ${task.cellularActiveWorkers} workers · $doneCell chunks",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CellularViolet
+                        )
+                    }
+
+                    // Target vs Actual ratio readout
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
@@ -292,7 +314,7 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                         )
                         LegendDot(
                             color = CellularViolet,
-                            label = "Cell ${formatBytes(task.cellularBytes)} ($actualCellPct%)"
+                            label = "Data ${formatBytes(task.cellularBytes)} ($actualCellPct%)"
                         )
                     }
 
@@ -306,10 +328,8 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
 
                     // Per-chunk visual map
                     if (task.chunks.isNotEmpty()) {
-                        val doneWifi = task.chunks.count { it.completedByInterface == NetworkInterfaceType.WIFI }
-                        val doneCell = task.chunks.count { it.completedByInterface == NetworkInterfaceType.CELLULAR }
                         Text(
-                            text = "Chunk Map (${doneWifi + doneCell}/${task.chunks.size}) • Wi-Fi: $doneWifi, Cell: $doneCell",
+                            text = "Chunk Map (${doneWifi + doneCell}/${task.chunks.size})",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

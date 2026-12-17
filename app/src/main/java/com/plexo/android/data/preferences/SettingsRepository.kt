@@ -31,12 +31,12 @@ class SettingsRepository(private val context: Context) {
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val mode = prefs[Keys.BALANCING_MODE]?.let { runCatching { BalancingMode.valueOf(it) }.getOrNull() }
-            ?: BalancingMode.WEIGHTED
+            ?: BalancingMode.AUTO_SPEED
         val theme = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
             ?: ThemeMode.DARK
         AppSettings(
             balancingMode = mode,
-            wifiWeightPercent = (prefs[Keys.WIFI_WEIGHT_PERCENT] ?: 60).coerceIn(0, 100),
+            wifiWeightPercent = (prefs[Keys.WIFI_WEIGHT_PERCENT] ?: 50).coerceIn(0, 100),
             proxyPort = (prefs[Keys.PROXY_PORT] ?: 10808).coerceIn(1024, 65535),
             parallelStreams = (prefs[Keys.PARALLEL_STREAMS] ?: 6).coerceIn(1, 16),
             chunkSizeKb = (prefs[Keys.CHUNK_SIZE_KB] ?: 1024).coerceIn(128, 8192),

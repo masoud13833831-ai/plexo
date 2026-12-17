@@ -46,6 +46,8 @@ data class DownloadTaskState(
     val downloadedBytes: Long = 0L,
     val wifiBytes: Long = 0L,
     val cellularBytes: Long = 0L,
+    val wifiActiveWorkers: Int = 0,
+    val cellularActiveWorkers: Int = 0,
     val combinedSpeedBytesPerSec: Long = 0L,
     val etaSeconds: Long? = null,
     val chunks: List<DownloadChunk> = emptyList(),
