@@ -7,6 +7,7 @@ import com.plexo.android.PlexoApp
 import com.plexo.android.core.proxy.ProxyStatus
 import com.plexo.android.data.model.AppSettings
 import com.plexo.android.data.model.BalancingMode
+import com.plexo.android.data.model.BatchAddResult
 import com.plexo.android.data.model.DownloadQueueItem
 import com.plexo.android.data.model.DownloadStatus
 import com.plexo.android.data.model.DownloadTaskState
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class PlexoViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -36,8 +39,18 @@ class PlexoViewModel(application: Application) : AndroidViewModel(application) {
 
     val downloadState: StateFlow<DownloadTaskState> = app.downloadEngine.taskState
 
+    // Isolated state snapshot for the Single Link tab (never overwritten by Queue items)
+    private val _singleLinkState = MutableStateFlow(DownloadTaskState())
+    val singleLinkState: StateFlow<DownloadTaskState> = _singleLinkState.asStateFlow()
+
+    private val queueMutex = Mutex()
+    private var lastQueuePersistMs = 0L
+
     private val _queue = MutableStateFlow<List<DownloadQueueItem>>(emptyList())
     val queue: StateFlow<List<DownloadQueueItem>> = _queue.asStateFlow()
+
+    private val _isQueueRunning = MutableStateFlow(false)
+    val isQueueRunning: StateFlow<Boolean> = _isQueueRunning.asStateFlow()
 
     val settings: StateFlow<AppSettings> = app.settingsRepository.settingsFlow
         .onEach { updated ->
@@ -53,152 +66,251 @@ class PlexoViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            _queue.value = app.queueRepository.queueFlow.first()
+            val loaded = DownloadQueueOps.recoverInterruptedItems(app.queueRepository.queueFlow.first())
+            queueMutex.withLock {
+                _queue.value = loaded
+                app.queueRepository.saveQueue(loaded)
+            }
         }
 
-        // Sync live download progress onto the active queue item
+        // Route live engine snapshots cleanly to Single Link OR Queue item (strictly decoupled)
         viewModelScope.launch {
             app.downloadEngine.taskState.collect { task ->
-                val itemId = task.activeQueueItemId ?: return@collect
-                if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.PAUSED) {
-                    mutateQueue { items ->
-                        items.map { item ->
-                            if (item.id == itemId) {
-                                item.copy(
-                                    fileName = task.fileName.ifBlank { item.fileName },
-                                    outputPath = task.outputPath ?: item.outputPath,
-                                    totalBytes = if (task.totalBytes > 0L) task.totalBytes else item.totalBytes,
-                                    downloadedBytes = task.downloadedBytes,
-                                    status = if (task.status == DownloadStatus.PAUSED) {
-                                        QueueItemStatus.PAUSED
-                                    } else {
-                                        QueueItemStatus.DOWNLOADING
-                                    }
-                                )
-                            } else item
-                        }
+                if (task.isQueueTask) {
+                    val now = System.currentTimeMillis()
+                    val isTransition = task.status != DownloadStatus.DOWNLOADING
+                    mutateQueue(persist = isTransition || (now - lastQueuePersistMs >= 2000L)) { items ->
+                        DownloadQueueOps.syncProgress(items, task)
                     }
+                    if (isTransition || (now - lastQueuePersistMs >= 2000L)) {
+                        lastQueuePersistMs = now
+                    }
+                } else if (task.status != DownloadStatus.IDLE) {
+                    _singleLinkState.value = task
                 }
             }
         }
 
-        // Auto-advance to the next QUEUED item when the active download completes or fails
+        // Sequential ADM auto-advance after ParallelDownloadEngine finishes full cleanup
         app.downloadEngine.onDownloadFinished = { terminal ->
             viewModelScope.launch {
-                val itemId = terminal.activeQueueItemId
-                if (itemId != null) {
-                    val newStatus = if (terminal.status == DownloadStatus.COMPLETED) {
-                        QueueItemStatus.COMPLETED
+                if (terminal.isQueueTask) {
+                    mutateQueue(persist = true) { items ->
+                        DownloadQueueOps.syncProgress(items, terminal)
+                    }
+                    val shouldAdvance = DownloadQueueOps.shouldAutoAdvance(
+                        terminal = terminal,
+                        isQueueRunning = _isQueueRunning.value,
+                        autoStartNext = settings.value.autoStartNextInQueue
+                    )
+                    if (shouldAdvance) {
+                        startNextQueuedItemLocked()
                     } else {
-                        QueueItemStatus.FAILED
+                        _isQueueRunning.value = false
                     }
-                    mutateQueue { items ->
-                        items.map { item ->
-                            if (item.id == itemId) {
-                                item.copy(
-                                    fileName = terminal.fileName.ifBlank { item.fileName },
-                                    outputPath = terminal.outputPath ?: item.outputPath,
-                                    totalBytes = if (terminal.totalBytes > 0L) terminal.totalBytes else item.totalBytes,
-                                    downloadedBytes = terminal.downloadedBytes,
-                                    status = newStatus,
-                                    errorMessage = terminal.errorMessage
-                                )
-                            } else item
-                        }
-                    }
+                } else {
+                    _singleLinkState.value = terminal
                 }
-                startNextQueuedIfIdle()
             }
         }
     }
 
-    // --- Queue operations ---
+    // --- Single Link operations (strictly isolated from Queue) ---
 
-    fun addUrlsToQueue(rawInput: String): Int {
-        val urls = DownloadQueueOps.parseBatchUrls(rawInput)
-        if (urls.isEmpty()) return 0
-        val newItems = DownloadQueueOps.createItemsFromUrls(urls, System.currentTimeMillis())
+    fun startOrResumeSingleLink(url: String) {
+        val trimmed = url.trim()
+        if (!DownloadQueueOps.isValidHttpUrl(trimmed)) return
+        // Starting a single-link download pauses queue auto-advance so they never fight
+        _isQueueRunning.value = false
         viewModelScope.launch {
-            mutateQueue { it + newItems }
-            startNextQueuedIfIdle()
+            mutateQueue(persist = true) { DownloadQueueOps.markAllActivePaused(it) }
+            app.downloadEngine.startOrResume(trimmed, settings.value, queueItemId = null)
         }
-        return newItems.size
+    }
+
+    fun pauseSingleLink() {
+        val cur = app.downloadEngine.taskState.value
+        if (!cur.isQueueTask) {
+            app.downloadEngine.pause()
+        }
+    }
+
+    fun cancelSingleLink() {
+        val cur = app.downloadEngine.taskState.value
+        if (!cur.isQueueTask) {
+            app.downloadEngine.cancel()
+            _singleLinkState.value = DownloadTaskState(status = DownloadStatus.CANCELLED)
+        }
+    }
+
+    // --- ADM-Style Queue Master Controls ---
+
+    fun startQueue() {
+        _isQueueRunning.value = true
+        viewModelScope.launch {
+            val active = app.downloadEngine.taskState.value
+            if (active.isQueueTask && (active.status == DownloadStatus.DOWNLOADING || active.status == DownloadStatus.PROBING)) {
+                return@launch
+            }
+            val next = queueMutex.withLock { DownloadQueueOps.nextStartableItem(_queue.value) }
+            if (next == null) {
+                _isQueueRunning.value = false
+                return@launch
+            }
+            mutateQueue(persist = true) { DownloadQueueOps.markItemStarting(it, next.id) }
+            app.downloadEngine.startOrResume(next.url, settings.value, queueItemId = next.id)
+        }
+    }
+
+    fun pauseQueue() {
+        _isQueueRunning.value = false
+        val active = app.downloadEngine.taskState.value
+        if (active.isQueueTask && (active.status == DownloadStatus.DOWNLOADING || active.status == DownloadStatus.PROBING)) {
+            app.downloadEngine.pause()
+        }
+        viewModelScope.launch {
+            mutateQueue(persist = true) { DownloadQueueOps.markAllActivePaused(it) }
+        }
+    }
+
+    fun stopAll() {
+        _isQueueRunning.value = false
+        app.downloadEngine.cancel()
+        viewModelScope.launch {
+            mutateQueue(persist = true) { DownloadQueueOps.markAllActivePaused(it) }
+        }
+    }
+
+    fun setAutoStartNextInQueue(enabled: Boolean) {
+        viewModelScope.launch {
+            app.settingsRepository.updateAutoStartNextInQueue(enabled)
+        }
+    }
+
+    // --- Per-Item Queue Operations ---
+
+    fun addUrlsToQueue(rawInput: String, onResult: ((BatchAddResult) -> Unit)? = null) {
+        viewModelScope.launch {
+            val result = queueMutex.withLock {
+                val (updated, stats) = DownloadQueueOps.appendUniqueUrls(
+                    existing = _queue.value,
+                    rawInput = rawInput,
+                    nowMs = System.currentTimeMillis()
+                )
+                if (stats.addedCount > 0) {
+                    _queue.value = updated
+                    app.queueRepository.saveQueue(updated)
+                }
+                stats
+            }
+            onResult?.invoke(result)
+            // Only auto-start if queue runner is already active AND nothing is downloading
+            if (result.addedCount > 0 && _isQueueRunning.value && settings.value.autoStartNextInQueue) {
+                val active = app.downloadEngine.taskState.value
+                if (active.status != DownloadStatus.DOWNLOADING && active.status != DownloadStatus.PROBING) {
+                    startNextQueuedItemLocked()
+                }
+            }
+        }
     }
 
     fun startQueueItem(id: String) {
-        val item = _queue.value.firstOrNull { it.id == id } ?: return
         viewModelScope.launch {
-            mutateQueue { items ->
+            val item = queueMutex.withLock { _queue.value.firstOrNull { it.id == id } } ?: return@launch
+            _isQueueRunning.value = true
+            mutateQueue(persist = true) { DownloadQueueOps.markItemStarting(it, item.id) }
+            app.downloadEngine.startOrResume(item.url, settings.value, queueItemId = item.id)
+        }
+    }
+
+    fun pauseQueueItem(id: String) {
+        val active = app.downloadEngine.taskState.value
+        if (active.activeQueueItemId == id) {
+            _isQueueRunning.value = false
+            app.downloadEngine.pause()
+        }
+        viewModelScope.launch {
+            mutateQueue(persist = true) { items ->
                 items.map {
-                    when {
-                        it.id == id -> it.copy(status = QueueItemStatus.DOWNLOADING, errorMessage = null)
-                        it.status == QueueItemStatus.DOWNLOADING -> it.copy(status = QueueItemStatus.PAUSED)
-                        else -> it
-                    }
+                    if (it.id == id && it.status == QueueItemStatus.DOWNLOADING) {
+                        it.copy(status = QueueItemStatus.PAUSED, speedBytesPerSec = 0L, etaSeconds = null)
+                    } else it
                 }
             }
-            app.downloadEngine.startOrResume(item.url, settings.value, queueItemId = item.id)
         }
     }
 
     fun retryQueueItem(id: String) {
         viewModelScope.launch {
-            mutateQueue { items ->
-                items.map {
-                    if (it.id == id) it.copy(status = QueueItemStatus.QUEUED, errorMessage = null)
-                    else it
-                }
+            mutateQueue(persist = true) { DownloadQueueOps.markItemForRetry(it, id) }
+            val active = app.downloadEngine.taskState.value
+            if (_isQueueRunning.value &&
+                active.status != DownloadStatus.DOWNLOADING &&
+                active.status != DownloadStatus.PROBING
+            ) {
+                startNextQueuedItemLocked()
             }
-            startNextQueuedIfIdle()
         }
     }
 
     fun removeQueueItem(id: String) {
-        if (downloadState.value.activeQueueItemId == id &&
-            downloadState.value.status == DownloadStatus.DOWNLOADING
+        val active = app.downloadEngine.taskState.value
+        if (active.activeQueueItemId == id &&
+            (active.status == DownloadStatus.DOWNLOADING || active.status == DownloadStatus.PROBING)
         ) {
             app.downloadEngine.cancel()
         }
         viewModelScope.launch {
-            mutateQueue { items -> items.filterNot { it.id == id } }
+            mutateQueue(persist = true) { DownloadQueueOps.removeItem(it, id) }
         }
     }
 
     fun moveQueueItemUp(id: String) {
         viewModelScope.launch {
-            mutateQueue { DownloadQueueOps.moveUp(it, id) }
+            mutateQueue(persist = true) { DownloadQueueOps.moveUp(it, id) }
         }
     }
 
     fun moveQueueItemDown(id: String) {
         viewModelScope.launch {
-            mutateQueue { DownloadQueueOps.moveDown(it, id) }
+            mutateQueue(persist = true) { DownloadQueueOps.moveDown(it, id) }
         }
     }
 
     fun clearCompletedQueueItems() {
         viewModelScope.launch {
-            mutateQueue { DownloadQueueOps.clearCompleted(it) }
+            mutateQueue(persist = true) { DownloadQueueOps.clearCompleted(it) }
         }
     }
 
-    private suspend fun startNextQueuedIfIdle() {
-        val active = downloadState.value.status
-        if (active == DownloadStatus.DOWNLOADING || active == DownloadStatus.PROBING) return
-        val next = DownloadQueueOps.nextQueuedItem(_queue.value) ?: return
-        mutateQueue { items ->
-            items.map {
-                if (it.id == next.id) it.copy(status = QueueItemStatus.DOWNLOADING, errorMessage = null)
-                else it
+    private suspend fun startNextQueuedItemLocked() {
+        val next = queueMutex.withLock {
+            val candidate = DownloadQueueOps.nextQueuedItem(_queue.value)
+            if (candidate != null) {
+                val updated = DownloadQueueOps.markItemStarting(_queue.value, candidate.id)
+                _queue.value = updated
+                app.queueRepository.saveQueue(updated)
+            }
+            candidate
+        }
+        if (next != null) {
+            app.downloadEngine.startOrResume(next.url, settings.value, queueItemId = next.id)
+        } else {
+            _isQueueRunning.value = false
+        }
+    }
+
+    private suspend fun mutateQueue(
+        persist: Boolean,
+        transform: (List<DownloadQueueItem>) -> List<DownloadQueueItem>
+    ) {
+        queueMutex.withLock {
+            val updated = transform(_queue.value)
+            _queue.value = updated
+            if (persist) {
+                app.queueRepository.saveQueue(updated)
             }
         }
-        app.downloadEngine.startOrResume(next.url, settings.value, queueItemId = next.id)
-    }
-
-    private suspend fun mutateQueue(transform: (List<DownloadQueueItem>) -> List<DownloadQueueItem>) {
-        val updated = transform(_queue.value)
-        _queue.value = updated
-        app.queueRepository.saveQueue(updated)
     }
 
     // --- Proxy / Network / Settings ---
@@ -337,18 +449,5 @@ class PlexoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             app.settingsRepository.updateThemeMode(themeMode)
         }
-    }
-
-    fun startOrResumeDownload(url: String) {
-        val activeId = downloadState.value.activeQueueItemId
-        app.downloadEngine.startOrResume(url, settings.value, queueItemId = activeId)
-    }
-
-    fun pauseDownload() {
-        app.downloadEngine.pause()
-    }
-
-    fun cancelDownload() {
-        app.downloadEngine.cancel()
     }
 }

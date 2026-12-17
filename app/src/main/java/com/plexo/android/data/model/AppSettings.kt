@@ -18,6 +18,7 @@ data class AppSettings(
     val cellularDataCapMb: Long = 0L, // 0 = Off
     val downloadFolderUri: String = "", // empty = default Downloads/Plexo
     val downloadFolderLabel: String = "Downloads/Plexo",
+    val autoStartNextInQueue: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK
 ) {
     val cellularWeightPercent: Int

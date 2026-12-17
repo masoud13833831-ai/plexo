@@ -32,6 +32,7 @@ class SettingsRepository(private val context: Context) {
         val CELLULAR_DATA_CAP_MB = longPreferencesKey("cellular_data_cap_mb")
         val DOWNLOAD_FOLDER_URI = stringPreferencesKey("download_folder_uri")
         val DOWNLOAD_FOLDER_LABEL = stringPreferencesKey("download_folder_label")
+        val AUTO_START_NEXT_IN_QUEUE = booleanPreferencesKey("auto_start_next_in_queue")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -54,6 +55,7 @@ class SettingsRepository(private val context: Context) {
             cellularDataCapMb = (prefs[Keys.CELLULAR_DATA_CAP_MB] ?: 0L).coerceAtLeast(0L),
             downloadFolderUri = prefs[Keys.DOWNLOAD_FOLDER_URI] ?: "",
             downloadFolderLabel = prefs[Keys.DOWNLOAD_FOLDER_LABEL]?.ifBlank { "Downloads/Plexo" } ?: "Downloads/Plexo",
+            autoStartNextInQueue = prefs[Keys.AUTO_START_NEXT_IN_QUEUE] ?: true,
             themeMode = theme
         )
     }
@@ -103,6 +105,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun resetDownloadFolder() {
         updateDownloadFolder("", "Downloads/Plexo")
+    }
+
+    suspend fun updateAutoStartNextInQueue(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_START_NEXT_IN_QUEUE] = enabled }
     }
 
     suspend fun updateThemeMode(themeMode: ThemeMode) {

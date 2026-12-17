@@ -4,7 +4,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,12 +34,14 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -52,10 +53,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -73,11 +77,14 @@ import com.plexo.android.data.model.BalancingMode
 import com.plexo.android.data.model.ChunkStatus
 import com.plexo.android.data.model.DownloadQueueItem
 import com.plexo.android.data.model.DownloadStatus
+import com.plexo.android.data.model.DownloadTaskState
 import com.plexo.android.data.model.NetworkInterfaceType
 import com.plexo.android.data.model.QueueItemStatus
+import com.plexo.android.data.model.SpeedUnit
 import com.plexo.android.data.model.formatBytes
 import com.plexo.android.data.model.formatEta
 import com.plexo.android.data.model.formatSpeed
+import com.plexo.android.data.preferences.DownloadQueueOps
 import com.plexo.android.ui.components.SpeedEquationBar
 import com.plexo.android.ui.state.PlexoViewModel
 import com.plexo.android.ui.theme.CellularViolet
@@ -90,12 +97,17 @@ import java.io.File
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DownloaderScreen(viewModel: PlexoViewModel) {
-    val task by viewModel.downloadState.collectAsStateWithLifecycle()
+    val singleTask by viewModel.singleLinkState.collectAsStateWithLifecycle()
     val queue by viewModel.queue.collectAsStateWithLifecycle()
+    val isQueueRunning by viewModel.isQueueRunning.collectAsStateWithLifecycle()
     val netState by viewModel.networkState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var urlInput by rememberSaveable { mutableStateOf("") }
+
+    // Completely decoupled sub-tab inputs & active tab index
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var singleUrlInput by rememberSaveable { mutableStateOf("") }
+    var queueUrlInput by rememberSaveable { mutableStateOf("") }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -116,14 +128,16 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
         BalancingMode.WIFI_ONLY -> "Target: 100% Wi-Fi"
         BalancingMode.CELLULAR_ONLY -> "Target: 100% Data"
     }
+    val isAutoMaxSpeed = settings.balancingMode == BalancingMode.AUTO_SPEED
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Header + speed unit chip
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -157,7 +171,6 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
         }
 
         // Compact live Max-Speed / Manual % toggle
-        val isAutoMaxSpeed = settings.balancingMode == BalancingMode.AUTO_SPEED
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -168,7 +181,11 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
                 Text(
                     text = if (isAutoMaxSpeed) "Max-Speed (Work-Stealing)" else "Manual % Ratio",
                     style = MaterialTheme.typography.labelLarge,
@@ -247,26 +264,121 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
             }
         }
 
-        // Batch URL input + Clipboard paste
+        // Sub-tabs: Single Link | Queue (ADM)
+        TabRow(
+            selectedTabIndex = selectedTab,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+        ) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("Single Link", fontWeight = FontWeight.SemiBold) }
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = {
+                    val label = if (queue.isNotEmpty()) "Queue (ADM) · ${queue.size}" else "Queue (ADM)"
+                    Text(label, fontWeight = FontWeight.SemiBold)
+                }
+            )
+        }
+
+        if (selectedTab == 0) {
+            SingleLinkSection(
+                urlInput = singleUrlInput,
+                onUrlInputChange = { singleUrlInput = it },
+                task = singleTask,
+                speedUnit = settings.speedUnit,
+                onPaste = {
+                    val pasted = readClipboardText(context)
+                    if (pasted.isNotBlank()) singleUrlInput = pasted.trim()
+                },
+                onStart = {
+                    val trimmed = singleUrlInput.trim()
+                    if (!DownloadQueueOps.isValidHttpUrl(trimmed)) {
+                        Toast.makeText(context, "Enter a valid http/https URL", Toast.LENGTH_SHORT).show()
+                    } else {
+                        viewModel.startOrResumeSingleLink(trimmed)
+                    }
+                },
+                onPause = { viewModel.pauseSingleLink() },
+                onResume = { viewModel.startOrResumeSingleLink(singleTask.url) },
+                onCancel = { viewModel.cancelSingleLink() },
+                onOpen = { openDownloadedFile(context, singleTask.outputPath, singleTask.fileName) },
+                onShare = { shareDownloadedFile(context, singleTask.outputPath, singleTask.fileName) }
+            )
+        } else {
+            AdmQueueSection(
+                queue = queue,
+                isQueueRunning = isQueueRunning,
+                autoStartNext = settings.autoStartNextInQueue,
+                speedUnit = settings.speedUnit,
+                queueUrlInput = queueUrlInput,
+                onQueueUrlInputChange = { queueUrlInput = it },
+                onPasteBatch = {
+                    val pasted = readClipboardText(context)
+                    if (pasted.isNotBlank()) {
+                        queueUrlInput = if (queueUrlInput.isBlank()) pasted else "$queueUrlInput\n$pasted"
+                    }
+                },
+                onAddBatch = {
+                    viewModel.addUrlsToQueue(queueUrlInput) { res ->
+                        if (res.addedCount > 0) queueUrlInput = ""
+                        val msg = buildString {
+                            append("Added ${res.addedCount}")
+                            if (res.skippedDuplicates > 0) append(" • ${res.skippedDuplicates} duplicate(s) skipped")
+                            if (res.invalidCount > 0) append(" • ${res.invalidCount} invalid")
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onStartQueue = { viewModel.startQueue() },
+                onPauseQueue = { viewModel.pauseQueue() },
+                onStopAll = { viewModel.stopAll() },
+                onAutoStartChanged = { viewModel.setAutoStartNextInQueue(it) },
+                onClearCompleted = { viewModel.clearCompletedQueueItems() },
+                onStartItem = { viewModel.startQueueItem(it) },
+                onPauseItem = { viewModel.pauseQueueItem(it) },
+                onRetryItem = { viewModel.retryQueueItem(it) },
+                onMoveUp = { viewModel.moveQueueItemUp(it) },
+                onMoveDown = { viewModel.moveQueueItemDown(it) },
+                onRemoveItem = { viewModel.removeQueueItem(it) },
+                onOpenItem = { item -> openDownloadedFile(context, item.outputPath, item.fileName) },
+                onShareItem = { item -> shareDownloadedFile(context, item.outputPath, item.fileName) }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SingleLinkSection(
+    urlInput: String,
+    onUrlInputChange: (String) -> Unit,
+    task: DownloadTaskState,
+    speedUnit: SpeedUnit,
+    onPaste: () -> Unit,
+    onStart: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: () -> Unit,
+    onShare: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         OutlinedTextField(
             value = urlInput,
-            onValueChange = { urlInput = it },
-            label = { Text("Paste URL(s) — one per line for batch queue") },
-            placeholder = { Text("https://example.com/file1.iso\nhttps://example.com/file2.zip") },
-            minLines = 2,
-            maxLines = 4,
+            onValueChange = onUrlInputChange,
+            label = { Text("Single download URL (http / https)") },
+            placeholder = { Text("https://example.com/archive.zip") },
+            singleLine = true,
             shape = RoundedCornerShape(14.dp),
             trailingIcon = {
-                IconButton(
-                    onClick = {
-                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val pasted = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                        if (pasted.isNotBlank()) {
-                            urlInput = if (urlInput.isBlank()) pasted else "$urlInput\n$pasted"
-                        }
-                    }
-                ) {
-                    Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste from clipboard")
+                IconButton(onClick = onPaste) {
+                    Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste URL")
                 }
             },
             modifier = Modifier.fillMaxWidth()
@@ -276,44 +388,51 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Button(
-                onClick = {
-                    val added = viewModel.addUrlsToQueue(urlInput)
-                    if (added > 0) {
-                        urlInput = ""
-                        Toast.makeText(context, "Added $added item(s) to queue", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "Enter valid http/https URL(s)", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                enabled = urlInput.isNotBlank(),
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(Icons.Outlined.Add, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("Add to Queue")
-            }
-
             when (task.status) {
                 DownloadStatus.DOWNLOADING, DownloadStatus.PROBING -> {
-                    OutlinedButton(onClick = { viewModel.pauseDownload() }) {
+                    OutlinedButton(
+                        onClick = onPause,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(Icons.Outlined.Pause, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text("Pause")
+                    }
+                    OutlinedButton(onClick = onCancel) {
+                        Icon(Icons.Outlined.Stop, contentDescription = null, tint = ErrorRose)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cancel", color = ErrorRose)
                     }
                 }
                 DownloadStatus.PAUSED -> {
-                    OutlinedButton(onClick = { viewModel.startOrResumeDownload(task.url) }) {
+                    Button(
+                        onClick = onResume,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(Icons.Outlined.PlayArrow, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text("Resume")
                     }
+                    OutlinedButton(onClick = onCancel) {
+                        Icon(Icons.Outlined.Close, contentDescription = null, tint = ErrorRose)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Cancel", color = ErrorRose)
+                    }
                 }
-                else -> {}
+                else -> {
+                    Button(
+                        onClick = onStart,
+                        enabled = urlInput.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Download Now")
+                    }
+                }
             }
         }
 
-        // Active Download Progress & Chunk Map
         if (task.status != DownloadStatus.IDLE) {
             val doneWifi = task.chunks.count { it.completedByInterface == NetworkInterfaceType.WIFI }
             val doneCell = task.chunks.count { it.completedByInterface == NetworkInterfaceType.CELLULAR }
@@ -343,23 +462,16 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "ETA: ${formatEta(task.etaSeconds)}  •  Avg: ${formatSpeed(task.averageSpeedBytesPerSec, settings.speedUnit)}",
+                                text = "ETA: ${formatEta(task.etaSeconds)}  •  Avg: ${formatSpeed(task.averageSpeedBytesPerSec, speedUnit)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = formatSpeed(task.combinedSpeedBytesPerSec, settings.speedUnit),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = CombinedEmerald
-                            )
-                            if (task.status == DownloadStatus.DOWNLOADING) {
-                                IconButton(onClick = { viewModel.cancelDownload() }) {
-                                    Icon(Icons.Outlined.Close, contentDescription = "Cancel", tint = ErrorRose)
-                                }
-                            }
-                        }
+                        Text(
+                            text = formatSpeed(task.combinedSpeedBytesPerSec, speedUnit),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = CombinedEmerald
+                        )
                     }
 
                     LinearProgressIndicator(
@@ -368,7 +480,7 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                             .fillMaxWidth()
                             .height(8.dp)
                             .clip(CircleShape),
-                        color = CombinedEmerald,
+                        color = if (task.status == DownloadStatus.FAILED) ErrorRose else CombinedEmerald,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
 
@@ -439,6 +551,21 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                         )
                     }
 
+                    if (task.status == DownloadStatus.COMPLETED && !task.outputPath.isNullOrBlank()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = onOpen, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open")
+                            }
+                            OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share")
+                            }
+                        }
+                    }
+
                     if (task.chunks.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -472,22 +599,154 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                 }
             }
         }
+    }
+}
 
-        // Persistent Download Queue List
+@Composable
+private fun AdmQueueSection(
+    queue: List<DownloadQueueItem>,
+    isQueueRunning: Boolean,
+    autoStartNext: Boolean,
+    speedUnit: SpeedUnit,
+    queueUrlInput: String,
+    onQueueUrlInputChange: (String) -> Unit,
+    onPasteBatch: () -> Unit,
+    onAddBatch: () -> Unit,
+    onStartQueue: () -> Unit,
+    onPauseQueue: () -> Unit,
+    onStopAll: () -> Unit,
+    onAutoStartChanged: (Boolean) -> Unit,
+    onClearCompleted: () -> Unit,
+    onStartItem: (String) -> Unit,
+    onPauseItem: (String) -> Unit,
+    onRetryItem: (String) -> Unit,
+    onMoveUp: (String) -> Unit,
+    onMoveDown: (String) -> Unit,
+    onRemoveItem: (String) -> Unit,
+    onOpenItem: (DownloadQueueItem) -> Unit,
+    onShareItem: (DownloadQueueItem) -> Unit
+) {
+    val queuedCount = queue.count { it.status == QueueItemStatus.QUEUED }
+    val activeCount = queue.count { it.status == QueueItemStatus.DOWNLOADING }
+    val doneCount = queue.count { it.status == QueueItemStatus.COMPLETED }
+    val failedCount = queue.count { it.status == QueueItemStatus.FAILED }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // ADM Master Controls Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onStartQueue,
+                        enabled = !isQueueRunning && queue.any {
+                            it.status == QueueItemStatus.QUEUED || it.status == QueueItemStatus.PAUSED
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Start Queue", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onPauseQueue,
+                        enabled = isQueueRunning || activeCount > 0,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pause Queue", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onStopAll,
+                        enabled = isQueueRunning || activeCount > 0
+                    ) {
+                        Icon(Icons.Outlined.Stop, contentDescription = null, tint = ErrorRose, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-start next item", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Sequential ADM execution — waits for cleanup before starting next",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autoStartNext,
+                        onCheckedChange = onAutoStartChanged
+                    )
+                }
+            }
+        }
+
+        // Batch Add Card (independent from Single Link)
+        OutlinedCard(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = queueUrlInput,
+                    onValueChange = onQueueUrlInputChange,
+                    label = { Text("Batch add URLs (one per line)") },
+                    placeholder = { Text("https://example.com/file1.iso\nhttps://example.com/file2.zip") },
+                    minLines = 2,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(12.dp),
+                    trailingIcon = {
+                        IconButton(onClick = onPasteBatch) {
+                            Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste URLs")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = onAddBatch,
+                    enabled = queueUrlInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add to Queue (Duplicate-Safe)")
+                }
+            }
+        }
+
+        // Summary strip + Clear Completed
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Download Queue (${queue.size})",
-                style = MaterialTheme.typography.titleMedium
+                text = "Q: $queuedCount • Active: $activeCount • Done: $doneCount • Failed: $failedCount",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (queue.any { it.status == QueueItemStatus.COMPLETED }) {
-                TextButton(onClick = { viewModel.clearCompletedQueueItems() }) {
+            if (doneCount > 0) {
+                TextButton(onClick = onClearCompleted) {
                     Icon(Icons.Outlined.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Clear Completed")
+                    Text("Clear Done")
                 }
             }
         }
@@ -508,16 +767,17 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
             queue.forEachIndexed { index, item ->
                 QueueItemCard(
                     item = item,
+                    speedUnit = speedUnit,
                     canMoveUp = index > 0,
                     canMoveDown = index < queue.lastIndex,
-                    onStartOrResume = { viewModel.startQueueItem(item.id) },
-                    onPause = { viewModel.pauseDownload() },
-                    onRetry = { viewModel.retryQueueItem(item.id) },
-                    onMoveUp = { viewModel.moveQueueItemUp(item.id) },
-                    onMoveDown = { viewModel.moveQueueItemDown(item.id) },
-                    onRemove = { viewModel.removeQueueItem(item.id) },
-                    onOpen = { openDownloadedFile(context, item.outputPath, item.fileName) },
-                    onShare = { shareDownloadedFile(context, item.outputPath, item.fileName) }
+                    onStartOrResume = { onStartItem(item.id) },
+                    onPause = { onPauseItem(item.id) },
+                    onRetry = { onRetryItem(item.id) },
+                    onMoveUp = { onMoveUp(item.id) },
+                    onMoveDown = { onMoveDown(item.id) },
+                    onRemove = { onRemoveItem(item.id) },
+                    onOpen = { onOpenItem(item) },
+                    onShare = { onShareItem(item) }
                 )
             }
         }
@@ -527,6 +787,7 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
 @Composable
 private fun QueueItemCard(
     item: DownloadQueueItem,
+    speedUnit: SpeedUnit,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onStartOrResume: () -> Unit,
@@ -564,8 +825,16 @@ private fun QueueItemCard(
             Text(
                 text = buildString {
                     append(item.status.name)
-                    if (item.totalBytes > 0L) append(" • ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}")
+                    if (item.totalBytes > 0L) {
+                        append(" • ${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}")
+                    } else if (item.downloadedBytes > 0L) {
+                        append(" • ${formatBytes(item.downloadedBytes)}")
+                    }
                     append(" • ${(item.progressFraction * 100).toInt()}%")
+                    if (item.status == QueueItemStatus.DOWNLOADING && item.speedBytesPerSec > 0L) {
+                        append(" • ${formatSpeed(item.speedBytesPerSec, speedUnit)}")
+                        item.etaSeconds?.let { append(" • ETA ${formatEta(it)}") }
+                    }
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = badgeColor
@@ -583,11 +852,11 @@ private fun QueueItemCard(
                 )
             }
 
-            if (!item.errorMessage.isNullOrBlank() && item.status == QueueItemStatus.FAILED) {
+            if (!item.errorMessage.isNullOrBlank()) {
                 Text(
                     text = item.errorMessage,
                     style = MaterialTheme.typography.labelSmall,
-                    color = ErrorRose,
+                    color = if (item.status == QueueItemStatus.COMPLETED) HedgeAmber else ErrorRose,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -639,6 +908,11 @@ private fun QueueItemCard(
             }
         }
     }
+}
+
+private fun readClipboardText(context: Context): String {
+    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    return cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
 }
 
 private fun resolveShareableUri(context: Context, location: String): Uri? {

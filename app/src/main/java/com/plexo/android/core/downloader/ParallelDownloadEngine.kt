@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -60,6 +61,7 @@ class ParallelDownloadEngine(
     @Volatile
     var onDownloadFinished: ((DownloadTaskState) -> Unit)? = null
 
+    private val engineMutex = Mutex()
     private val queueMutex = Mutex()
     private var downloadJob: Job? = null
     private var speedTickerJob: Job? = null
@@ -94,87 +96,145 @@ class ParallelDownloadEngine(
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return
 
-        val current = _taskState.value
-        val resuming = current.status == DownloadStatus.PAUSED &&
-            current.url == trimmed &&
-            current.chunks.isNotEmpty() &&
-            !current.outputPath.isNullOrBlank()
+        scope.launch(Dispatchers.IO) {
+            engineMutex.withLock {
+                val prevJob = downloadJob
+                val current = _taskState.value
 
-        if (downloadJob?.isActive == true) return
-        isPaused.set(false)
+                // Avoid duplicate start if the exact same download is already active
+                if (prevJob?.isActive == true &&
+                    current.url == trimmed &&
+                    current.activeQueueItemId == queueItemId &&
+                    (current.status == DownloadStatus.DOWNLOADING || current.status == DownloadStatus.PROBING)
+                ) {
+                    return@withLock
+                }
 
-        downloadJob = scope.launch(Dispatchers.IO) {
-            try {
-                if (resuming) {
-                    if (downloadStartTimeMs.get() == 0L) {
-                        downloadStartTimeMs.set(System.currentTimeMillis())
-                    }
-                    runDownload(
-                        url = trimmed,
-                        targetFile = File(current.outputPath!!),
-                        supportsRange = current.supportsRange,
-                        totalBytes = current.totalBytes
-                    )
-                } else {
-                    startFreshDownload(trimmed, queueItemId)
+                // Strictly wait for any prior job to finish cleanup before starting a new one
+                if (prevJob != null && prevJob.isActive) {
+                    isPaused.set(false)
+                    prevJob.cancelAndJoin()
                 }
-            } catch (_: CancellationException) {
-                if (isPaused.get()) {
-                    _taskState.update {
-                        it.copy(
-                            status = DownloadStatus.PAUSED,
-                            combinedSpeedBytesPerSec = 0L,
-                            wifiActiveWorkers = 0,
-                            cellularActiveWorkers = 0
-                        )
-                    }
-                } else {
-                    _taskState.update {
-                        it.copy(
-                            status = DownloadStatus.CANCELLED,
-                            combinedSpeedBytesPerSec = 0L,
-                            wifiActiveWorkers = 0,
-                            cellularActiveWorkers = 0
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                val failedState = _taskState.updateAndGetState {
-                    it.copy(
-                        status = DownloadStatus.FAILED,
-                        combinedSpeedBytesPerSec = 0L,
-                        wifiActiveWorkers = 0,
-                        cellularActiveWorkers = 0,
-                        errorMessage = e.message ?: "Download failed"
-                    )
-                }
-                onDownloadFinished?.invoke(failedState)
-            } finally {
+                downloadJob = null
+                stopSpeedTicker()
                 wifiActiveWorkers.set(0)
                 cellActiveWorkers.set(0)
-                stopSpeedTicker()
+
+                val stagingPath = _taskState.value.stagingFilePath
+                val resuming = _taskState.value.status == DownloadStatus.PAUSED &&
+                    _taskState.value.url == trimmed &&
+                    _taskState.value.activeQueueItemId == queueItemId &&
+                    _taskState.value.chunks.isNotEmpty() &&
+                    !stagingPath.isNullOrBlank() &&
+                    File(stagingPath).exists()
+
+                isPaused.set(false)
+
+                val newJob = scope.launch(Dispatchers.IO) {
+                    var terminalToNotify: DownloadTaskState? = null
+                    try {
+                        if (resuming) {
+                            if (downloadStartTimeMs.get() == 0L) {
+                                downloadStartTimeMs.set(System.currentTimeMillis())
+                            }
+                            terminalToNotify = runDownload(
+                                url = trimmed,
+                                targetFile = File(stagingPath!!),
+                                supportsRange = _taskState.value.supportsRange,
+                                totalBytes = _taskState.value.totalBytes
+                            )
+                        } else {
+                            terminalToNotify = startFreshDownload(trimmed, queueItemId)
+                        }
+                    } catch (_: CancellationException) {
+                        val nextStatus = if (isPaused.get()) DownloadStatus.PAUSED else DownloadStatus.CANCELLED
+                        _taskState.update {
+                            it.copy(
+                                status = nextStatus,
+                                combinedSpeedBytesPerSec = 0L,
+                                etaSeconds = null,
+                                wifiActiveWorkers = 0,
+                                cellularActiveWorkers = 0
+                            )
+                        }
+                    } catch (e: Exception) {
+                        terminalToNotify = _taskState.updateAndGetState {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                combinedSpeedBytesPerSec = 0L,
+                                etaSeconds = null,
+                                wifiActiveWorkers = 0,
+                                cellularActiveWorkers = 0,
+                                errorMessage = e.message ?: "Download failed"
+                            )
+                        }
+                    } finally {
+                        wifiActiveWorkers.set(0)
+                        cellActiveWorkers.set(0)
+                        stopSpeedTicker()
+                        downloadJob = null
+                    }
+                    // Strictly notify AFTER channels, ticker, worker counts, and downloadJob are cleaned up
+                    if (terminalToNotify != null) {
+                        onDownloadFinished?.invoke(terminalToNotify)
+                    }
+                }
+                downloadJob = newJob
             }
         }
     }
 
     fun pause() {
-        if (_taskState.value.status != DownloadStatus.DOWNLOADING) return
+        val st = _taskState.value.status
+        if (st != DownloadStatus.DOWNLOADING && st != DownloadStatus.PROBING) return
         isPaused.set(true)
-        downloadJob?.cancel()
+        scope.launch(Dispatchers.IO) {
+            engineMutex.withLock {
+                val job = downloadJob
+                if (job != null && job.isActive) {
+                    job.cancelAndJoin()
+                }
+                downloadJob = null
+                stopSpeedTicker()
+                wifiActiveWorkers.set(0)
+                cellActiveWorkers.set(0)
+                _taskState.update {
+                    it.copy(
+                        status = DownloadStatus.PAUSED,
+                        combinedSpeedBytesPerSec = 0L,
+                        etaSeconds = null,
+                        wifiActiveWorkers = 0,
+                        cellularActiveWorkers = 0
+                    )
+                }
+            }
+        }
     }
 
     fun cancel() {
         isPaused.set(false)
-        downloadJob?.cancel()
-        stopSpeedTicker()
-        completedChunks.clear()
-        activeHedgeChunks.clear()
-        wifiActiveWorkers.set(0)
-        cellActiveWorkers.set(0)
-        _taskState.value = DownloadTaskState(status = DownloadStatus.CANCELLED)
+        scope.launch(Dispatchers.IO) {
+            engineMutex.withLock {
+                val job = downloadJob
+                if (job != null && job.isActive) {
+                    job.cancelAndJoin()
+                }
+                downloadJob = null
+                stopSpeedTicker()
+                completedChunks.clear()
+                activeHedgeChunks.clear()
+                wifiActiveWorkers.set(0)
+                cellActiveWorkers.set(0)
+                val prevStaging = _taskState.value.stagingFilePath
+                if (!prevStaging.isNullOrBlank()) {
+                    runCatching { File(prevStaging).delete() }
+                }
+                _taskState.value = DownloadTaskState(status = DownloadStatus.CANCELLED)
+            }
+        }
     }
 
-    private suspend fun startFreshDownload(urlString: String, queueItemId: String?) {
+    private suspend fun startFreshDownload(urlString: String, queueItemId: String?): DownloadTaskState {
         val snapshotSettings = activeSettings
         scheduler.reset()
         completedChunks.clear()
@@ -212,14 +272,15 @@ class ParallelDownloadEngine(
             activeQueueItemId = queueItemId,
             url = urlString,
             fileName = fileName,
-            outputPath = outputFile.absolutePath,
+            stagingFilePath = outputFile.absolutePath,
+            outputPath = null,
             status = DownloadStatus.DOWNLOADING,
             supportsRange = probe.supportsRange,
             totalBytes = probe.contentLength,
             chunks = chunks
         )
 
-        runDownload(
+        return runDownload(
             url = urlString,
             targetFile = outputFile,
             supportsRange = probe.supportsRange,
@@ -292,7 +353,7 @@ class ParallelDownloadEngine(
         targetFile: File,
         supportsRange: Boolean,
         totalBytes: Long
-    ) {
+    ): DownloadTaskState {
         _taskState.update { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
         startSpeedTicker()
 
@@ -347,6 +408,7 @@ class ParallelDownloadEngine(
                 _taskState.updateAndGetState {
                     it.copy(
                         status = DownloadStatus.COMPLETED,
+                        stagingFilePath = null,
                         outputPath = saveRes.locationUriOrPath,
                         downloadedBytes = if (totalBytes > 0L) totalBytes else it.downloadedBytes,
                         combinedSpeedBytesPerSec = 0L,
@@ -364,11 +426,12 @@ class ParallelDownloadEngine(
                         combinedSpeedBytesPerSec = 0L,
                         wifiActiveWorkers = 0,
                         cellularActiveWorkers = 0,
+                        etaSeconds = null,
                         errorMessage = firstErr ?: "Some chunks failed to download"
                     )
                 }
             }
-            onDownloadFinished?.invoke(terminalState)
+            return terminalState
         } finally {
             runCatching { channel.close() }
             runCatching { raf.close() }

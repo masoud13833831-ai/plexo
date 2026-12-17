@@ -51,6 +51,8 @@ data class DownloadQueueItem(
     val outputPath: String? = null,
     val totalBytes: Long = -1L,
     val downloadedBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long? = null,
     val status: QueueItemStatus = QueueItemStatus.QUEUED,
     val errorMessage: String? = null,
     val addedAtMs: Long = 0L
@@ -63,10 +65,17 @@ data class DownloadQueueItem(
         }
 }
 
+data class BatchAddResult(
+    val addedCount: Int,
+    val skippedDuplicates: Int,
+    val invalidCount: Int
+)
+
 data class DownloadTaskState(
     val activeQueueItemId: String? = null,
     val url: String = "",
     val fileName: String = "",
+    val stagingFilePath: String? = null,
     val outputPath: String? = null,
     val status: DownloadStatus = DownloadStatus.IDLE,
     val supportsRange: Boolean = false,
@@ -82,8 +91,15 @@ data class DownloadTaskState(
     val chunks: List<DownloadChunk> = emptyList(),
     val errorMessage: String? = null
 ) {
+    val isQueueTask: Boolean
+        get() = activeQueueItemId != null
+
     val progressFraction: Float
-        get() = if (totalBytes <= 0L) 0f else (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        get() = when {
+            status == DownloadStatus.COMPLETED -> 1f
+            totalBytes <= 0L -> 0f
+            else -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        }
 
     val wifiShareFraction: Float
         get() = if (downloadedBytes <= 0L) 0f else (wifiBytes.toFloat() / downloadedBytes.toFloat()).coerceIn(0f, 1f)

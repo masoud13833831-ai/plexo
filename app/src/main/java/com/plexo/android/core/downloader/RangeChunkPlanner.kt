@@ -4,6 +4,7 @@ import com.plexo.android.data.model.ChunkStatus
 import com.plexo.android.data.model.DownloadChunk
 import kotlin.math.ceil
 import kotlin.math.max
+import java.net.URLDecoder
 import kotlin.math.min
 
 /**
@@ -94,11 +95,18 @@ object RangeChunkPlanner {
             val regex = Regex("""filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?""", RegexOption.IGNORE_CASE)
             val match = regex.find(contentDisposition)
             val candidate = match?.groupValues?.getOrNull(1)?.trim()
-            if (!candidate.isNullOrBlank()) return sanitizeFileName(candidate)
+            if (!candidate.isNullOrBlank()) {
+                val decoded = runCatching { URLDecoder.decode(candidate, "UTF-8") }.getOrDefault(candidate)
+                return sanitizeFileName(decoded)
+            }
         }
-        val cleanUrl = url.substringBefore('?').substringBefore('#')
+        val cleanUrl = url.substringBefore('?').substringBefore('#').trimEnd('/')
         val segment = cleanUrl.substringAfterLast('/', "").trim()
-        return if (segment.isNotBlank()) sanitizeFileName(segment) else "plexo_download.bin"
+        if (segment.isBlank() || segment.contains("://") || segment.equals("http:", true) || segment.equals("https:", true)) {
+            return "plexo_download.bin"
+        }
+        val decoded = runCatching { URLDecoder.decode(segment, "UTF-8") }.getOrDefault(segment)
+        return sanitizeFileName(decoded)
     }
 
     private fun sanitizeFileName(raw: String): String =
