@@ -41,20 +41,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 /**
- * Multi-network parallel HTTP/HTTPS downloader.
- *
- * In [BalancingMode.AUTO_SPEED] (default — Work-Stealing mode):
- * - Spawns dedicated, independent worker coroutines per active interface (Wi-Fi & Cellular).
- * - Each worker steals the next free PENDING chunk from the Mutex-protected shared queue,
- *   downloads it at 100% of its interface's maximum speed without waiting for the other
- *   interface, and immediately grabs the next free chunk upon completion.
- * - If a chunk fails on one interface, it is returned to PENDING so the surviving interface's
- *   workers immediately pick it up.
- * - When no PENDING chunks remain, idle workers on the faster interface can tail-race
- *   (hedge) slow remaining chunks — first-to-finish wins cleanly.
- *
- * In [BalancingMode.WEIGHTED] / [BalancingMode.ROUND_ROBIN] / single-interface modes:
- * - Workers consult live [NetworkScheduler] using live [activeSettings] on every chunk.
+ * Multi-network parallel HTTP/HTTPS downloader with dedicated per-interface
+ * work-stealing worker pools (AUTO_SPEED default), live settings updates,
+ * live ETA + average speed tracking, and queue-completion callbacks.
  */
 class ParallelDownloadEngine(
     private val context: Context,
@@ -67,6 +56,9 @@ class ParallelDownloadEngine(
 
     @Volatile
     private var activeSettings: AppSettings = AppSettings()
+
+    @Volatile
+    var onDownloadFinished: ((DownloadTaskState) -> Unit)? = null
 
     private val queueMutex = Mutex()
     private var downloadJob: Job? = null
@@ -81,6 +73,7 @@ class ParallelDownloadEngine(
     private val intervalBytes = AtomicLong(0L)
     private val wifiActiveWorkers = AtomicInteger(0)
     private val cellActiveWorkers = AtomicInteger(0)
+    private val downloadStartTimeMs = AtomicLong(0L)
 
     fun updateSettings(settings: AppSettings) {
         val prev = activeSettings
@@ -92,7 +85,11 @@ class ParallelDownloadEngine(
         }
     }
 
-    fun startOrResume(url: String, settings: AppSettings) {
+    fun startOrResume(
+        url: String,
+        settings: AppSettings,
+        queueItemId: String? = null
+    ) {
         updateSettings(settings)
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return
@@ -109,6 +106,9 @@ class ParallelDownloadEngine(
         downloadJob = scope.launch(Dispatchers.IO) {
             try {
                 if (resuming) {
+                    if (downloadStartTimeMs.get() == 0L) {
+                        downloadStartTimeMs.set(System.currentTimeMillis())
+                    }
                     runDownload(
                         url = trimmed,
                         targetFile = File(current.outputPath!!),
@@ -116,7 +116,7 @@ class ParallelDownloadEngine(
                         totalBytes = current.totalBytes
                     )
                 } else {
-                    startFreshDownload(trimmed)
+                    startFreshDownload(trimmed, queueItemId)
                 }
             } catch (_: CancellationException) {
                 if (isPaused.get()) {
@@ -139,7 +139,7 @@ class ParallelDownloadEngine(
                     }
                 }
             } catch (e: Exception) {
-                _taskState.update {
+                val failedState = _taskState.updateAndGetState {
                     it.copy(
                         status = DownloadStatus.FAILED,
                         combinedSpeedBytesPerSec = 0L,
@@ -148,6 +148,7 @@ class ParallelDownloadEngine(
                         errorMessage = e.message ?: "Download failed"
                     )
                 }
+                onDownloadFinished?.invoke(failedState)
             } finally {
                 wifiActiveWorkers.set(0)
                 cellActiveWorkers.set(0)
@@ -173,7 +174,7 @@ class ParallelDownloadEngine(
         _taskState.value = DownloadTaskState(status = DownloadStatus.CANCELLED)
     }
 
-    private suspend fun startFreshDownload(urlString: String) {
+    private suspend fun startFreshDownload(urlString: String, queueItemId: String?) {
         val snapshotSettings = activeSettings
         scheduler.reset()
         completedChunks.clear()
@@ -181,17 +182,18 @@ class ParallelDownloadEngine(
         wifiBytes.set(0L)
         cellBytes.set(0L)
         intervalBytes.set(0L)
+        downloadStartTimeMs.set(System.currentTimeMillis())
 
         _taskState.value = DownloadTaskState(
+            activeQueueItemId = queueItemId,
             url = urlString,
             status = DownloadStatus.PROBING
         )
 
         val probe = probeServer(urlString, snapshotSettings)
         val fileName = RangeChunkPlanner.deriveFileName(urlString, probe.contentDisposition)
-        val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        downloadsDir.mkdirs()
-        val outputFile = File(downloadsDir, fileName)
+        val stagingDir = File(context.cacheDir, "plexo_staging").apply { mkdirs() }
+        val outputFile = File(stagingDir, "${System.currentTimeMillis()}_$fileName.part")
 
         val chunks = RangeChunkPlanner.planChunks(
             contentLength = probe.contentLength,
@@ -207,6 +209,7 @@ class ParallelDownloadEngine(
         }
 
         _taskState.value = DownloadTaskState(
+            activeQueueItemId = queueItemId,
             url = urlString,
             fileName = fileName,
             outputPath = outputFile.absolutePath,
@@ -307,7 +310,6 @@ class ParallelDownloadEngine(
         try {
             coroutineScope {
                 val jobs = if (useDedicatedWorkStealing) {
-                    // Split worker pool evenly across both interfaces: each interface works independently at 100% max speed
                     val wifiWorkers = max(1, (workerCount + 1) / 2)
                     val cellWorkers = max(1, workerCount / 2)
                     val wJobs = (0 until wifiWorkers).map {
@@ -334,20 +336,29 @@ class ParallelDownloadEngine(
             val allDone = _taskState.value.chunks.all {
                 it.status == ChunkStatus.COMPLETED || it.status == ChunkStatus.HEDGED_WINNER
             }
-            if (allDone) {
-                _taskState.update {
+            val terminalState = if (allDone) {
+                val saveRes = DownloadDestinationHelper.saveToDestination(
+                    context = context,
+                    stagedFile = targetFile,
+                    desiredFileName = _taskState.value.fileName.ifBlank { "plexo_download.bin" },
+                    treeUriString = activeSettings.downloadFolderUri,
+                    folderLabel = activeSettings.downloadFolderLabel
+                )
+                _taskState.updateAndGetState {
                     it.copy(
                         status = DownloadStatus.COMPLETED,
+                        outputPath = saveRes.locationUriOrPath,
                         downloadedBytes = if (totalBytes > 0L) totalBytes else it.downloadedBytes,
                         combinedSpeedBytesPerSec = 0L,
                         wifiActiveWorkers = 0,
                         cellularActiveWorkers = 0,
-                        etaSeconds = 0L
+                        etaSeconds = 0L,
+                        errorMessage = saveRes.fallbackWarning
                     )
                 }
             } else {
                 val firstErr = _taskState.value.chunks.firstOrNull { it.status == ChunkStatus.FAILED }?.lastError
-                _taskState.update {
+                _taskState.updateAndGetState {
                     it.copy(
                         status = DownloadStatus.FAILED,
                         combinedSpeedBytesPerSec = 0L,
@@ -357,6 +368,7 @@ class ParallelDownloadEngine(
                     )
                 }
             }
+            onDownloadFinished?.invoke(terminalState)
         } finally {
             runCatching { channel.close() }
             runCatching { raf.close() }
@@ -374,7 +386,6 @@ class ParallelDownloadEngine(
             val liveSettings = activeSettings
             val iface = chooseWorkerInterface(pinnedInterface, liveSettings)
             if (iface == null) {
-                // If pinned interface went offline, exit gracefully so surviving workers finish remaining PENDING chunks
                 if (pinnedInterface != null && !networkController.state.value.let {
                         if (pinnedInterface == NetworkInterfaceType.WIFI) it.wifi.isUsable else it.cellular.isUsable
                     }
@@ -422,7 +433,6 @@ class ParallelDownloadEngine(
                     }
                 }
             } catch (e: CancellationException) {
-                // Requeue chunk cleanly if paused so resume restarts it cleanly
                 if (!completedChunks.contains(chunk.index) && !isHedge) {
                     requeueChunk(chunk.index, null)
                 }
@@ -435,7 +445,6 @@ class ParallelDownloadEngine(
                             it.copy(status = ChunkStatus.FAILED, lastError = e.message)
                         }
                     } else {
-                        // Return chunk back to PENDING so the surviving/other interface steals it immediately!
                         requeueChunk(chunk.index, e.message)
                         delay(200L * attemptsNow)
                     }
@@ -461,7 +470,6 @@ class ParallelDownloadEngine(
                 state.cellular.isUsable
             }
             if (pinnedUsable) return pinnedInterface
-            // Pinned interface dropped: allow failover to surviving link if autoFailover is enabled
             return if (settings.autoFailover) {
                 val other = if (pinnedInterface == NetworkInterfaceType.WIFI) {
                     NetworkInterfaceType.CELLULAR
@@ -545,6 +553,10 @@ class ParallelDownloadEngine(
                     if (completedChunks.contains(chunk.index)) {
                         return
                     }
+                    // If Cellular data cap triggered mid-chunk, gracefully return chunk to queue so Wi-Fi finishes it
+                    if (iface == NetworkInterfaceType.CELLULAR && !networkController.state.value.cellular.isUsable) {
+                        throw IOException("Cellular paused (data cap or disabled)")
+                    }
                     val read = input.read(buffer)
                     if (read == -1) break
 
@@ -602,6 +614,16 @@ class ParallelDownloadEngine(
         }
     }
 
+    private inline fun MutableStateFlow<DownloadTaskState>.updateAndGetState(
+        transform: (DownloadTaskState) -> DownloadTaskState
+    ): DownloadTaskState {
+        while (true) {
+            val prev = value
+            val next = transform(prev)
+            if (compareAndSet(prev, next)) return next
+        }
+    }
+
     private fun startSpeedTicker() {
         stopSpeedTicker()
         speedTickerJob = scope.launch(Dispatchers.Default) {
@@ -609,11 +631,18 @@ class ParallelDownloadEngine(
             while (isActive) {
                 delay(tickMs)
                 val bps = (intervalBytes.getAndSet(0L) * 1000L) / tickMs
+                val startMs = downloadStartTimeMs.get()
+                val elapsedSec = max(1.0, (System.currentTimeMillis() - startMs) / 1000.0)
+                val totalTransferred = wifiBytes.get() + cellBytes.get()
+                val avgBps = (totalTransferred / elapsedSec).toLong()
+
                 _taskState.update { state ->
                     val remaining = max(0L, state.totalBytes - state.downloadedBytes)
-                    val eta = if (state.totalBytes > 0L && bps > 0L) remaining / bps else null
+                    val speedForEta = if (bps > 0L) bps else avgBps
+                    val eta = if (state.totalBytes > 0L && speedForEta > 0L) remaining / speedForEta else null
                     state.copy(
                         combinedSpeedBytesPerSec = bps,
+                        averageSpeedBytesPerSec = avgBps,
                         etaSeconds = eta,
                         wifiBytes = wifiBytes.get(),
                         cellularBytes = cellBytes.get(),

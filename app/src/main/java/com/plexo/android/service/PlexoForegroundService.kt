@@ -25,8 +25,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service keeping the DualNetworkController and LocalBondingProxy alive
- * while displaying live combined Wi-Fi + Cellular throughput in a persistent notification.
+ * Foreground service keeping DualNetworkController and LocalBondingProxy alive
+ * while showing live combined speed in the user's selected SpeedUnit (MB/s or Mbps).
  */
 class PlexoForegroundService : Service() {
 
@@ -52,6 +52,7 @@ class PlexoForegroundService : Service() {
 
         serviceScope.launch {
             val settings = app.settingsRepository.settingsFlow.first()
+            app.networkController.updateCellularDataCapMb(settings.cellularDataCapMb)
             app.networkController.startMonitoring()
             app.proxy.start(settings)
             startNotificationUpdater(app)
@@ -67,11 +68,18 @@ class PlexoForegroundService : Service() {
             while (isActive) {
                 val netState = app.networkController.state.value
                 val proxyStatus = app.proxy.status.value
-                val title = "Plexo • ${formatSpeed(netState.combinedBytesPerSec)} combined"
-                val content = if (proxyStatus.isRunning) {
-                    "Proxy ${proxyStatus.address}  |  Wi-Fi ${formatSpeed(netState.wifi.currentBytesPerSec)} • Cell ${formatSpeed(netState.cellular.currentBytesPerSec)}"
-                } else {
-                    "Wi-Fi ${formatSpeed(netState.wifi.currentBytesPerSec)} • Cell ${formatSpeed(netState.cellular.currentBytesPerSec)}"
+                val unit = app.settingsRepository.settingsFlow.first().speedUnit
+                val title = "Plexo • ${formatSpeed(netState.combinedBytesPerSec, unit)} combined"
+                val content = buildString {
+                    if (proxyStatus.isRunning) {
+                        append("Proxy ${proxyStatus.address} | ")
+                    }
+                    append("Wi-Fi ${formatSpeed(netState.wifi.currentBytesPerSec, unit)} • ")
+                    if (netState.cellularCapReached) {
+                        append("Cell PAUSED (cap)")
+                    } else {
+                        append("Cell ${formatSpeed(netState.cellular.currentBytesPerSec, unit)}")
+                    }
                 }
                 nm.notify(NOTIFICATION_ID, buildNotification(title, content))
                 delay(1_000L)

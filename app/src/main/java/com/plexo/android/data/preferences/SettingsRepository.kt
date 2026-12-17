@@ -6,10 +6,12 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.plexo.android.data.model.AppSettings
 import com.plexo.android.data.model.BalancingMode
+import com.plexo.android.data.model.SpeedUnit
 import com.plexo.android.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -20,34 +22,48 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val BALANCING_MODE = stringPreferencesKey("balancing_mode")
+        val SPEED_UNIT = stringPreferencesKey("speed_unit")
         val WIFI_WEIGHT_PERCENT = intPreferencesKey("wifi_weight_percent")
         val PROXY_PORT = intPreferencesKey("proxy_port")
         val PARALLEL_STREAMS = intPreferencesKey("parallel_streams")
         val CHUNK_SIZE_KB = intPreferencesKey("chunk_size_kb")
         val AUTO_FAILOVER = booleanPreferencesKey("auto_failover")
         val ENABLE_TAIL_RACING = booleanPreferencesKey("enable_tail_racing")
+        val CELLULAR_DATA_CAP_MB = longPreferencesKey("cellular_data_cap_mb")
+        val DOWNLOAD_FOLDER_URI = stringPreferencesKey("download_folder_uri")
+        val DOWNLOAD_FOLDER_LABEL = stringPreferencesKey("download_folder_label")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         val mode = prefs[Keys.BALANCING_MODE]?.let { runCatching { BalancingMode.valueOf(it) }.getOrNull() }
             ?: BalancingMode.AUTO_SPEED
+        val speedUnit = prefs[Keys.SPEED_UNIT]?.let { runCatching { SpeedUnit.valueOf(it) }.getOrNull() }
+            ?: SpeedUnit.MB_PER_SEC
         val theme = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
             ?: ThemeMode.DARK
         AppSettings(
             balancingMode = mode,
+            speedUnit = speedUnit,
             wifiWeightPercent = (prefs[Keys.WIFI_WEIGHT_PERCENT] ?: 50).coerceIn(0, 100),
             proxyPort = (prefs[Keys.PROXY_PORT] ?: 10808).coerceIn(1024, 65535),
             parallelStreams = (prefs[Keys.PARALLEL_STREAMS] ?: 6).coerceIn(1, 16),
             chunkSizeKb = (prefs[Keys.CHUNK_SIZE_KB] ?: 1024).coerceIn(128, 8192),
             autoFailover = prefs[Keys.AUTO_FAILOVER] ?: true,
             enableTailRacing = prefs[Keys.ENABLE_TAIL_RACING] ?: true,
+            cellularDataCapMb = (prefs[Keys.CELLULAR_DATA_CAP_MB] ?: 0L).coerceAtLeast(0L),
+            downloadFolderUri = prefs[Keys.DOWNLOAD_FOLDER_URI] ?: "",
+            downloadFolderLabel = prefs[Keys.DOWNLOAD_FOLDER_LABEL]?.ifBlank { "Downloads/Plexo" } ?: "Downloads/Plexo",
             themeMode = theme
         )
     }
 
     suspend fun updateBalancingMode(mode: BalancingMode) {
         context.dataStore.edit { it[Keys.BALANCING_MODE] = mode.name }
+    }
+
+    suspend fun updateSpeedUnit(unit: SpeedUnit) {
+        context.dataStore.edit { it[Keys.SPEED_UNIT] = unit.name }
     }
 
     suspend fun updateWifiWeight(weightPercent: Int) {
@@ -72,6 +88,21 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateTailRacing(enabled: Boolean) {
         context.dataStore.edit { it[Keys.ENABLE_TAIL_RACING] = enabled }
+    }
+
+    suspend fun updateCellularDataCapMb(capMb: Long) {
+        context.dataStore.edit { it[Keys.CELLULAR_DATA_CAP_MB] = capMb.coerceAtLeast(0L) }
+    }
+
+    suspend fun updateDownloadFolder(uri: String, label: String) {
+        context.dataStore.edit {
+            it[Keys.DOWNLOAD_FOLDER_URI] = uri
+            it[Keys.DOWNLOAD_FOLDER_LABEL] = label.ifBlank { "Downloads/Plexo" }
+        }
+    }
+
+    suspend fun resetDownloadFolder() {
+        updateDownloadFolder("", "Downloads/Plexo")
     }
 
     suspend fun updateThemeMode(themeMode: ThemeMode) {

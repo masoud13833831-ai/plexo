@@ -36,7 +36,35 @@ enum class DownloadStatus {
     CANCELLED
 }
 
+enum class QueueItemStatus {
+    QUEUED,
+    DOWNLOADING,
+    PAUSED,
+    COMPLETED,
+    FAILED
+}
+
+data class DownloadQueueItem(
+    val id: String,
+    val url: String,
+    val fileName: String = "",
+    val outputPath: String? = null,
+    val totalBytes: Long = -1L,
+    val downloadedBytes: Long = 0L,
+    val status: QueueItemStatus = QueueItemStatus.QUEUED,
+    val errorMessage: String? = null,
+    val addedAtMs: Long = 0L
+) {
+    val progressFraction: Float
+        get() = when {
+            status == QueueItemStatus.COMPLETED -> 1f
+            totalBytes <= 0L -> 0f
+            else -> (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
 data class DownloadTaskState(
+    val activeQueueItemId: String? = null,
     val url: String = "",
     val fileName: String = "",
     val outputPath: String? = null,
@@ -49,6 +77,7 @@ data class DownloadTaskState(
     val wifiActiveWorkers: Int = 0,
     val cellularActiveWorkers: Int = 0,
     val combinedSpeedBytesPerSec: Long = 0L,
+    val averageSpeedBytesPerSec: Long = 0L,
     val etaSeconds: Long? = null,
     val chunks: List<DownloadChunk> = emptyList(),
     val errorMessage: String? = null

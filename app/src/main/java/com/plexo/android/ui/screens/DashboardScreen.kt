@@ -3,8 +3,10 @@ package com.plexo.android.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.SignalCellularAlt
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Wifi
@@ -53,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.plexo.android.data.model.BalancingMode
 import com.plexo.android.data.model.NetworkInterfaceSnapshot
 import com.plexo.android.data.model.NetworkInterfaceType
+import com.plexo.android.data.model.SpeedUnit
 import com.plexo.android.data.model.formatBytes
 import com.plexo.android.data.model.formatSpeed
 import com.plexo.android.ui.components.DualSpeedHistoryChart
@@ -61,6 +65,7 @@ import com.plexo.android.ui.state.PlexoViewModel
 import com.plexo.android.ui.theme.CellularViolet
 import com.plexo.android.ui.theme.CombinedEmerald
 import com.plexo.android.ui.theme.ErrorRose
+import com.plexo.android.ui.theme.HedgeAmber
 import com.plexo.android.ui.theme.WifiCyan
 
 @Composable
@@ -94,10 +99,42 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(onClick = { viewModel.resetTrafficCounters() }) {
-                Icon(
-                    imageVector = Icons.Outlined.Refresh,
-                    contentDescription = "Reset counters"
+            Row {
+                IconButton(
+                    onClick = {
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, viewModel.getSessionStatsExport())
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Export Session Stats"))
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = "Export stats"
+                    )
+                }
+                IconButton(onClick = { viewModel.resetTrafficCounters() }) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Reset counters"
+                    )
+                }
+            }
+        }
+
+        // Cellular Data Cap warning banner if reached
+        if (netState.cellularCapReached) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = HedgeAmber.copy(alpha = 0.16f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Cellular paused — ${settings.cellularDataCapMb} MB session cap reached. Switched to Wi-Fi Only.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = HedgeAmber,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 )
             }
         }
@@ -122,14 +159,37 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    StatusPill(
-                        label = if (proxyStatus.isRunning) "PROXY LIVE" else "IDLE",
-                        color = if (proxyStatus.isRunning) CombinedEmerald else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Quick tap-to-toggle MB/s <-> Mbps chip
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { viewModel.toggleSpeedUnit() }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = settings.speedUnit.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = WifiCyan
+                            )
+                        }
+                        StatusPill(
+                            label = if (proxyStatus.isRunning) "PROXY LIVE" else "IDLE",
+                            color = if (proxyStatus.isRunning) CombinedEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
-                // Visual equation: [Wi-Fi] + [Cellular] = [Total] + stacked bar
-                SpeedEquationBar(netState = netState, compact = false)
+                SpeedEquationBar(
+                    netState = netState,
+                    speedUnit = settings.speedUnit,
+                    compact = false
+                )
 
                 val totalBytes = netState.wifi.totalBytesTransferred + netState.cellular.totalBytesTransferred
                 val modeDetail = if (settings.balancingMode == BalancingMode.WEIGHTED) {
@@ -143,11 +203,11 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                // Dual-line / stacked area chart for Wi-Fi, Cellular, Combined
                 DualSpeedHistoryChart(
                     wifiSamples = netState.wifiSpeedHistoryBytesPerSec,
                     cellSamples = netState.cellularSpeedHistoryBytesPerSec,
-                    combinedSamples = netState.speedHistoryBytesPerSec
+                    combinedSamples = netState.speedHistoryBytesPerSec,
+                    speedUnit = settings.speedUnit
                 )
             }
         }
@@ -161,6 +221,7 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                 snapshot = netState.wifi,
                 icon = Icons.Outlined.Wifi,
                 accent = WifiCyan,
+                speedUnit = settings.speedUnit,
                 onToggle = { enabled ->
                     viewModel.setInterfaceEnabled(NetworkInterfaceType.WIFI, enabled)
                 },
@@ -170,6 +231,7 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                 snapshot = netState.cellular,
                 icon = Icons.Outlined.SignalCellularAlt,
                 accent = CellularViolet,
+                speedUnit = settings.speedUnit,
                 onToggle = { enabled ->
                     viewModel.setInterfaceEnabled(NetworkInterfaceType.CELLULAR, enabled)
                 },
@@ -294,6 +356,7 @@ private fun InterfaceCard(
     snapshot: NetworkInterfaceSnapshot,
     icon: ImageVector,
     accent: Color,
+    speedUnit: SpeedUnit,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -333,7 +396,7 @@ private fun InterfaceCard(
             }
 
             Text(
-                text = formatSpeed(snapshot.currentBytesPerSec),
+                text = formatSpeed(snapshot.currentBytesPerSec, speedUnit),
                 style = MaterialTheme.typography.headlineMedium,
                 color = if (snapshot.isUsable) accent else MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -341,7 +404,7 @@ private fun InterfaceCard(
             Text(
                 text = when {
                     !snapshot.isAvailable -> "Disconnected"
-                    !snapshot.isEnabledByUser -> "Paused by user"
+                    !snapshot.isEnabledByUser -> "Paused"
                     snapshot.ipAddress != null -> snapshot.ipAddress
                     else -> "Connected"
                 },

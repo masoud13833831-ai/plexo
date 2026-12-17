@@ -6,12 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -29,21 +27,17 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.plexo.android.data.model.DualNetworkState
+import com.plexo.android.data.model.SpeedUnit
 import com.plexo.android.data.model.formatSpeed
 import com.plexo.android.ui.theme.CellularViolet
 import com.plexo.android.ui.theme.CombinedEmerald
 import com.plexo.android.ui.theme.WifiCyan
 import kotlin.math.max
 
-/**
- * Bold visual equation + proportional stacked bar showing:
- *   [ Wi-Fi Speed ] + [ Cellular Speed ] = [ Combined Total Speed ]
- *
- * 100% driven by live DualNetworkState byte counters (zero dummy data).
- */
 @Composable
 fun SpeedEquationBar(
     netState: DualNetworkState,
+    speedUnit: SpeedUnit,
     compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -57,7 +51,6 @@ fun SpeedEquationBar(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)
     ) {
-        // Equation row: Wi-Fi + Cellular = Combined
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -65,7 +58,7 @@ fun SpeedEquationBar(
         ) {
             SpeedEquationChip(
                 label = "Wi-Fi",
-                speedText = formatSpeed(wifiSpeed),
+                speedText = formatSpeed(wifiSpeed, speedUnit),
                 percent = if (combined > 0L) (wifiShare * 100).toInt() else 0,
                 accent = WifiCyan,
                 compact = compact,
@@ -79,7 +72,7 @@ fun SpeedEquationBar(
             )
             SpeedEquationChip(
                 label = "Cellular",
-                speedText = formatSpeed(cellSpeed),
+                speedText = formatSpeed(cellSpeed, speedUnit),
                 percent = if (combined > 0L) (cellShare * 100).toInt() else 0,
                 accent = CellularViolet,
                 compact = compact,
@@ -93,7 +86,7 @@ fun SpeedEquationBar(
             )
             SpeedEquationChip(
                 label = "Total",
-                speedText = formatSpeed(combined),
+                speedText = formatSpeed(combined, speedUnit),
                 percent = if (combined > 0L) 100 else 0,
                 accent = CombinedEmerald,
                 compact = compact,
@@ -101,7 +94,6 @@ fun SpeedEquationBar(
             )
         }
 
-        // Stacked proportional speed contribution bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -170,15 +162,12 @@ private fun SpeedEquationChip(
     }
 }
 
-/**
- * Dual-line + stacked area Compose Canvas chart displaying live Wi-Fi (Cyan),
- * Cellular (Violet), and Combined (Emerald) speeds over time.
- */
 @Composable
 fun DualSpeedHistoryChart(
     wifiSamples: List<Long>,
     cellSamples: List<Long>,
     combinedSamples: List<Long>,
+    speedUnit: SpeedUnit,
     modifier: Modifier = Modifier
 ) {
     val maxSample = max(
@@ -205,7 +194,7 @@ fun DualSpeedHistoryChart(
                 ChartLegendDot(CombinedEmerald, "Combined")
             }
             Text(
-                text = "Peak ${formatSpeed(maxSample)}",
+                text = "Peak ${formatSpeed(maxSample, speedUnit)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -220,7 +209,6 @@ fun DualSpeedHistoryChart(
             val h = size.height
             val baseline = h - 4f
 
-            // Subtle horizontal grid lines
             for (frac in listOf(0.25f, 0.5f, 0.75f)) {
                 val y = baseline - (frac * (h - 10f))
                 drawLine(
@@ -266,7 +254,6 @@ fun DualSpeedHistoryChart(
                 return line to fill
             }
 
-            // Stacked soft fill for Combined behind individual curves
             val (combLine, combFill) = buildPaths(combinedSamples)
             drawPath(
                 path = combFill,
@@ -305,7 +292,6 @@ fun DualSpeedHistoryChart(
                 )
             }
 
-            // Combined line on top for crisp visual total
             drawPath(
                 path = combLine,
                 color = CombinedEmerald,

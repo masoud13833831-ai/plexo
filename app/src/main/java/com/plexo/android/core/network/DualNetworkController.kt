@@ -8,6 +8,10 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.plexo.android.data.model.DualNetworkState
 import com.plexo.android.data.model.NetworkInterfaceType
+import com.plexo.android.data.model.SpeedUnit
+import com.plexo.android.data.model.formatBytes
+import com.plexo.android.data.model.formatSpeed
+import com.plexo.android.data.model.shouldTriggerCellularCap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,9 +37,6 @@ import kotlin.math.max
 /**
  * Keeps both Wi-Fi and Cellular networks active simultaneously on non-root Android
  * using ConnectivityManager.requestNetwork(...) with explicit transport capabilities.
- *
- * Outgoing sockets and HTTP connections are bound explicitly to the chosen Network
- * handle via network.socketFactory / network.bindSocket / network.openConnection.
  */
 class DualNetworkController(
     context: Context,
@@ -47,6 +48,9 @@ class DualNetworkController(
     private val networks = ConcurrentHashMap<NetworkInterfaceType, Network>()
     private val monitoringStarted = AtomicBoolean(false)
     private var samplerJob: Job? = null
+
+    @Volatile
+    private var cellularCapMb: Long = 0L
 
     private val wifiTotalBytes = AtomicLong(0L)
     private val cellTotalBytes = AtomicLong(0L)
@@ -64,6 +68,11 @@ class DualNetworkController(
 
     private val wifiCallback = createNetworkCallback(NetworkInterfaceType.WIFI)
     private val cellularCallback = createNetworkCallback(NetworkInterfaceType.CELLULAR)
+
+    fun updateCellularDataCapMb(capMb: Long) {
+        cellularCapMb = capMb.coerceAtLeast(0L)
+        checkAndEnforceCellularCap()
+    }
 
     fun startMonitoring() {
         if (!monitoringStarted.compareAndSet(false, true)) return
@@ -89,6 +98,8 @@ class DualNetworkController(
                 val cellBps = (cellIntervalBytes.getAndSet(0L) * 1000L) / sampleIntervalMs
                 wifiPeakBps.accumulateAndGet(wifiBps, ::max)
                 cellPeakBps.accumulateAndGet(cellBps, ::max)
+
+                checkAndEnforceCellularCap()
 
                 _state.update { current ->
                     val updatedWifi = current.wifi.copy(
@@ -121,6 +132,25 @@ class DualNetworkController(
         }
     }
 
+    private fun checkAndEnforceCellularCap() {
+        val capMb = cellularCapMb
+        val used = cellTotalBytes.get()
+        if (shouldTriggerCellularCap(used, capMb)) {
+            _state.update { current ->
+                if (current.cellularCapReached) current
+                else current.copy(
+                    cellular = current.cellular.copy(isEnabledByUser = false),
+                    cellularCapReached = true
+                )
+            }
+        } else {
+            _state.update { current ->
+                if (!current.cellularCapReached) current
+                else current.copy(cellularCapReached = false)
+            }
+        }
+    }
+
     fun stopMonitoring() {
         if (!monitoringStarted.compareAndSet(true, false)) return
         samplerJob?.cancel()
@@ -134,7 +164,10 @@ class DualNetworkController(
         _state.update { current ->
             when (type) {
                 NetworkInterfaceType.WIFI -> current.copy(wifi = current.wifi.copy(isEnabledByUser = enabled))
-                NetworkInterfaceType.CELLULAR -> current.copy(cellular = current.cellular.copy(isEnabledByUser = enabled))
+                NetworkInterfaceType.CELLULAR -> current.copy(
+                    cellular = current.cellular.copy(isEnabledByUser = enabled),
+                    cellularCapReached = if (enabled) false else current.cellularCapReached
+                )
             }
         }
     }
@@ -149,6 +182,9 @@ class DualNetworkController(
             NetworkInterfaceType.CELLULAR -> {
                 cellTotalBytes.addAndGet(bytes)
                 cellIntervalBytes.addAndGet(bytes)
+                if (shouldTriggerCellularCap(cellTotalBytes.get(), cellularCapMb)) {
+                    checkAndEnforceCellularCap()
+                }
             }
         }
     }
@@ -178,16 +214,28 @@ class DualNetworkController(
             it.copy(
                 speedHistoryBytesPerSec = emptyList(),
                 wifiSpeedHistoryBytesPerSec = emptyList(),
-                cellularSpeedHistoryBytesPerSec = emptyList()
+                cellularSpeedHistoryBytesPerSec = emptyList(),
+                cellularCapReached = false
             )
+        }
+    }
+
+    fun formatSessionStatsExport(unit: SpeedUnit): String {
+        val s = _state.value
+        val total = s.wifi.totalBytesTransferred + s.cellular.totalBytesTransferred
+        return buildString {
+            appendLine("Plexo Android — Session Stats")
+            appendLine("Total transferred: ${formatBytes(total)}")
+            appendLine("Wi-Fi transferred: ${formatBytes(s.wifi.totalBytesTransferred)} (Peak: ${formatSpeed(s.wifi.peakBytesPerSec, unit)})")
+            appendLine("Cellular transferred: ${formatBytes(s.cellular.totalBytesTransferred)} (Peak: ${formatSpeed(s.cellular.peakBytesPerSec, unit)})")
+            if (cellularCapMb > 0L) {
+                appendLine("Cellular data cap: $cellularCapMb MB (Reached: ${s.cellularCapReached})")
+            }
         }
     }
 
     fun getNetworkHandle(type: NetworkInterfaceType): Network? = networks[type]
 
-    /**
-     * Opens a raw TCP socket explicitly bound to the requested Android Network.
-     */
     @Throws(IOException::class)
     fun openBoundSocket(
         type: NetworkInterfaceType,
@@ -213,10 +261,6 @@ class DualNetworkController(
         }
     }
 
-    /**
-     * Opens an HTTP/HTTPS URLConnection routed directly through the requested Network,
-     * preserving native Android TLS SNI and certificate verification.
-     */
     @Throws(IOException::class)
     fun openBoundConnection(type: NetworkInterfaceType, url: URL): URLConnection {
         val network = networks[type]

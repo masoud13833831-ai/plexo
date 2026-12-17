@@ -13,6 +13,11 @@ enum class BalancingMode(val label: String, val shortLabel: String) {
     CELLULAR_ONLY("Cellular Only", "Cellular")
 }
 
+enum class SpeedUnit(val label: String) {
+    MB_PER_SEC("MB/s"),
+    MBPS("Mbps")
+}
+
 data class NetworkInterfaceSnapshot(
     val type: NetworkInterfaceType,
     val isAvailable: Boolean = false,
@@ -40,7 +45,8 @@ data class DualNetworkState(
     val cellular: NetworkInterfaceSnapshot = NetworkInterfaceSnapshot(NetworkInterfaceType.CELLULAR),
     val speedHistoryBytesPerSec: List<Long> = emptyList(),
     val wifiSpeedHistoryBytesPerSec: List<Long> = emptyList(),
-    val cellularSpeedHistoryBytesPerSec: List<Long> = emptyList()
+    val cellularSpeedHistoryBytesPerSec: List<Long> = emptyList(),
+    val cellularCapReached: Boolean = false
 ) {
     val combinedBytesPerSec: Long
         get() = (if (wifi.isUsable) wifi.currentBytesPerSec else 0L) +
@@ -79,11 +85,38 @@ fun formatBytes(bytes: Long): String {
     return String.format("%.2f GB", gb)
 }
 
-fun formatSpeed(bytesPerSec: Long): String {
-    val mbps = (bytesPerSec * 8.0) / 1_000_000.0
-    return when {
-        bytesPerSec <= 0L -> "0 KB/s"
-        mbps >= 1.0 -> String.format("%.2f Mbps", mbps)
-        else -> String.format("%.0f KB/s", bytesPerSec / 1024.0)
+fun formatSpeed(bytesPerSec: Long, unit: SpeedUnit = SpeedUnit.MB_PER_SEC): String {
+    if (bytesPerSec <= 0L) {
+        return if (unit == SpeedUnit.MB_PER_SEC) "0 KB/s" else "0 Kbps"
     }
+    return when (unit) {
+        SpeedUnit.MB_PER_SEC -> {
+            val mbPerSec = bytesPerSec / (1024.0 * 1024.0)
+            if (mbPerSec >= 1.0) String.format("%.2f MB/s", mbPerSec)
+            else String.format("%.0f KB/s", bytesPerSec / 1024.0)
+        }
+        SpeedUnit.MBPS -> {
+            val bitsPerSec = bytesPerSec * 8.0
+            val mbps = bitsPerSec / 1_000_000.0
+            if (mbps >= 1.0) String.format("%.2f Mbps", mbps)
+            else String.format("%.0f Kbps", bitsPerSec / 1_000.0)
+        }
+    }
+}
+
+fun formatEta(seconds: Long?): String {
+    if (seconds == null || seconds < 0L) return "--"
+    val h = seconds / 3600L
+    val m = (seconds % 3600L) / 60L
+    val s = seconds % 60L
+    return if (h > 0L) {
+        String.format("%d:%02d:%02d", h, m, s)
+    } else {
+        String.format("%02d:%02d", m, s)
+    }
+}
+
+fun shouldTriggerCellularCap(cellUsedBytes: Long, capMb: Long): Boolean {
+    if (capMb <= 0L) return false
+    return cellUsedBytes >= capMb * 1024L * 1024L
 }
