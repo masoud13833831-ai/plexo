@@ -1,0 +1,285 @@
+package com.plexo.android.core.network
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import com.plexo.android.data.model.DualNetworkState
+import com.plexo.android.data.model.NetworkInterfaceSnapshot
+import com.plexo.android.data.model.NetworkInterfaceType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.net.URLConnection
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+
+/**
+ * Keeps both Wi-Fi and Cellular networks active simultaneously on non-root Android
+ * using ConnectivityManager.requestNetwork(...) with explicit transport capabilities.
+ *
+ * Outgoing sockets and HTTP connections are bound explicitly to the chosen Network
+ * handle via network.socketFactory / network.bindSocket / network.openConnection.
+ */
+class DualNetworkController(
+    context: Context,
+    private val scope: CoroutineScope
+) {
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    private val networks = ConcurrentHashMap<NetworkInterfaceType, Network>()
+    private val monitoringStarted = AtomicBoolean(false)
+    private var samplerJob: Job? = null
+
+    private val wifiTotalBytes = AtomicLong(0L)
+    private val cellTotalBytes = AtomicLong(0L)
+    private val wifiIntervalBytes = AtomicLong(0L)
+    private val cellIntervalBytes = AtomicLong(0L)
+    private val wifiActiveConns = AtomicInteger(0)
+    private val cellActiveConns = AtomicInteger(0)
+    private val wifiPeakBps = AtomicLong(0L)
+    private val cellPeakBps = AtomicLong(0L)
+    private val wifiLatencyMs = AtomicLong(0L)
+    private val cellLatencyMs = AtomicLong(0L)
+
+    private val _state = MutableStateFlow(DualNetworkState())
+    val state: StateFlow<DualNetworkState> = _state.asStateFlow()
+
+    private val wifiCallback = createNetworkCallback(NetworkInterfaceType.WIFI)
+    private val cellularCallback = createNetworkCallback(NetworkInterfaceType.CELLULAR)
+
+    fun startMonitoring() {
+        if (!monitoringStarted.compareAndSet(false, true)) return
+
+        val wifiRequest = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+
+        val cellularRequest = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+
+        runCatching { connectivityManager.requestNetwork(wifiRequest, wifiCallback) }
+        runCatching { connectivityManager.requestNetwork(cellularRequest, cellularCallback) }
+
+        samplerJob = scope.launch(Dispatchers.Default) {
+            val sampleIntervalMs = 500L
+            while (isActive) {
+                delay(sampleIntervalMs)
+                val wifiBps = (wifiIntervalBytes.getAndSet(0L) * 1000L) / sampleIntervalMs
+                val cellBps = (cellIntervalBytes.getAndSet(0L) * 1000L) / sampleIntervalMs
+                wifiPeakBps.accumulateAndGet(wifiBps, ::max)
+                cellPeakBps.accumulateAndGet(cellBps, ::max)
+
+                _state.update { current ->
+                    val updatedWifi = current.wifi.copy(
+                        currentBytesPerSec = wifiBps,
+                        totalBytesTransferred = wifiTotalBytes.get(),
+                        peakBytesPerSec = wifiPeakBps.get(),
+                        activeConnections = wifiActiveConns.get(),
+                        latencyMs = wifiLatencyMs.get()
+                    )
+                    val updatedCell = current.cellular.copy(
+                        currentBytesPerSec = cellBps,
+                        totalBytesTransferred = cellTotalBytes.get(),
+                        peakBytesPerSec = cellPeakBps.get(),
+                        activeConnections = cellActiveConns.get(),
+                        latencyMs = cellLatencyMs.get()
+                    )
+                    val combined = (if (updatedWifi.isUsable) wifiBps else 0L) +
+                        (if (updatedCell.isUsable) cellBps else 0L)
+                    val nextHistory = (current.speedHistoryBytesPerSec + combined).takeLast(40)
+                    current.copy(
+                        wifi = updatedWifi,
+                        cellular = updatedCell,
+                        speedHistoryBytesPerSec = nextHistory
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopMonitoring() {
+        if (!monitoringStarted.compareAndSet(true, false)) return
+        samplerJob?.cancel()
+        samplerJob = null
+        runCatching { connectivityManager.unregisterNetworkCallback(wifiCallback) }
+        runCatching { connectivityManager.unregisterNetworkCallback(cellularCallback) }
+        networks.clear()
+    }
+
+    fun setInterfaceEnabled(type: NetworkInterfaceType, enabled: Boolean) {
+        _state.update { current ->
+            when (type) {
+                NetworkInterfaceType.WIFI -> current.copy(wifi = current.wifi.copy(isEnabledByUser = enabled))
+                NetworkInterfaceType.CELLULAR -> current.copy(cellular = current.cellular.copy(isEnabledByUser = enabled))
+            }
+        }
+    }
+
+    fun recordBytes(type: NetworkInterfaceType, bytes: Long) {
+        if (bytes <= 0L) return
+        when (type) {
+            NetworkInterfaceType.WIFI -> {
+                wifiTotalBytes.addAndGet(bytes)
+                wifiIntervalBytes.addAndGet(bytes)
+            }
+            NetworkInterfaceType.CELLULAR -> {
+                cellTotalBytes.addAndGet(bytes)
+                cellIntervalBytes.addAndGet(bytes)
+            }
+        }
+    }
+
+    fun incrementActiveConnections(type: NetworkInterfaceType) {
+        when (type) {
+            NetworkInterfaceType.WIFI -> wifiActiveConns.incrementAndGet()
+            NetworkInterfaceType.CELLULAR -> cellActiveConns.incrementAndGet()
+        }
+    }
+
+    fun decrementActiveConnections(type: NetworkInterfaceType) {
+        when (type) {
+            NetworkInterfaceType.WIFI -> wifiActiveConns.updateAndGet { max(0, it - 1) }
+            NetworkInterfaceType.CELLULAR -> cellActiveConns.updateAndGet { max(0, it - 1) }
+        }
+    }
+
+    fun resetCounters() {
+        wifiTotalBytes.set(0L)
+        cellTotalBytes.set(0L)
+        wifiIntervalBytes.set(0L)
+        cellIntervalBytes.set(0L)
+        wifiPeakBps.set(0L)
+        cellPeakBps.set(0L)
+        _state.update { it.copy(speedHistoryBytesPerSec = emptyList()) }
+    }
+
+    fun getNetworkHandle(type: NetworkInterfaceType): Network? = networks[type]
+
+    /**
+     * Opens a raw TCP socket explicitly bound to the requested Android Network.
+     */
+    @Throws(IOException::class)
+    fun openBoundSocket(
+        type: NetworkInterfaceType,
+        host: String,
+        port: Int,
+        connectTimeoutMs: Int = 8_000
+    ): Socket {
+        val network = networks[type]
+            ?: throw IOException("${type.label} network is not currently available")
+
+        val startMs = System.currentTimeMillis()
+        val socket = network.socketFactory.createSocket()
+        return try {
+            // Double-bind explicitly to ensure routing table stays locked to this interface
+            network.bindSocket(socket)
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            val rtt = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            updateLatency(type, rtt)
+            socket
+        } catch (e: IOException) {
+            runCatching { socket.close() }
+            throw e
+        }
+    }
+
+    /**
+     * Opens an HTTP/HTTPS URLConnection routed directly through the requested Network,
+     * preserving native Android TLS SNI and certificate verification.
+     */
+    @Throws(IOException::class)
+    fun openBoundConnection(type: NetworkInterfaceType, url: URL): URLConnection {
+        val network = networks[type]
+            ?: throw IOException("${type.label} network is not currently available")
+        return network.openConnection(url)
+    }
+
+    private fun updateLatency(type: NetworkInterfaceType, sampleMs: Long) {
+        val target = if (type == NetworkInterfaceType.WIFI) wifiLatencyMs else cellLatencyMs
+        target.updateAndGet { prev ->
+            if (prev == 0L) sampleMs else ((prev * 7L) + (sampleMs * 3L)) / 10L
+        }
+    }
+
+    private fun createNetworkCallback(type: NetworkInterfaceType) =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                networks[type] = network
+                val caps = connectivityManager.getNetworkCapabilities(network)
+                val linkProps = connectivityManager.getLinkProperties(network)
+                updateSnapshot(type, isAvailable = true, caps = caps, linkProps = linkProps)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                networks[type] = network
+                val linkProps = connectivityManager.getLinkProperties(network)
+                updateSnapshot(type, isAvailable = true, caps = networkCapabilities, linkProps = linkProps)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                networks[type] = network
+                val caps = connectivityManager.getNetworkCapabilities(network)
+                updateSnapshot(type, isAvailable = true, caps = caps, linkProps = linkProperties)
+            }
+
+            override fun onLost(network: Network) {
+                if (networks[type] == network) {
+                    networks.remove(type)
+                }
+                updateSnapshot(type, isAvailable = false, caps = null, linkProps = null)
+            }
+        }
+
+    private fun updateSnapshot(
+        type: NetworkInterfaceType,
+        isAvailable: Boolean,
+        caps: NetworkCapabilities?,
+        linkProps: LinkProperties?
+    ) {
+        val ipv4 = linkProps?.linkAddresses
+            ?.firstOrNull { it.address is Inet4Address }
+            ?.address
+            ?.hostAddress
+        val anyIp = ipv4 ?: linkProps?.linkAddresses?.firstOrNull()?.address?.hostAddress
+        val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+        _state.update { current ->
+            val target = if (type == NetworkInterfaceType.WIFI) current.wifi else current.cellular
+            val updated = target.copy(
+                isAvailable = isAvailable,
+                isValidated = validated,
+                ipAddress = anyIp,
+                interfaceName = linkProps?.interfaceName,
+                estimatedDownKbps = caps?.linkDownstreamBandwidthKbps ?: 0,
+                estimatedUpKbps = caps?.linkUpstreamBandwidthKbps ?: 0
+            )
+            when (type) {
+                NetworkInterfaceType.WIFI -> current.copy(wifi = updated)
+                NetworkInterfaceType.CELLULAR -> current.copy(cellular = updated)
+            }
+        }
+    }
+}

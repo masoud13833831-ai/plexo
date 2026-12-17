@@ -1,0 +1,71 @@
+package com.plexo.android.data.model
+
+enum class NetworkInterfaceType(val label: String) {
+    WIFI("Wi-Fi"),
+    CELLULAR("Cellular")
+}
+
+enum class BalancingMode(val label: String, val shortLabel: String) {
+    WEIGHTED("Weighted Split", "Weighted"),
+    ROUND_ROBIN("Round-Robin", "Round-Robin"),
+    AUTO_SPEED("Auto-Speed", "Auto-Speed"),
+    WIFI_ONLY("Wi-Fi Only", "Wi-Fi"),
+    CELLULAR_ONLY("Cellular Only", "Cellular")
+}
+
+data class NetworkInterfaceSnapshot(
+    val type: NetworkInterfaceType,
+    val isAvailable: Boolean = false,
+    val isValidated: Boolean = false,
+    val isEnabledByUser: Boolean = true,
+    val ipAddress: String? = null,
+    val interfaceName: String? = null,
+    val estimatedDownKbps: Int = 0,
+    val estimatedUpKbps: Int = 0,
+    val totalBytesTransferred: Long = 0L,
+    val currentBytesPerSec: Long = 0L,
+    val peakBytesPerSec: Long = 0L,
+    val latencyMs: Long = 0L,
+    val activeConnections: Int = 0
+) {
+    val isUsable: Boolean
+        get() = isAvailable && isEnabledByUser
+
+    val speedMbps: Double
+        get() = (currentBytesPerSec * 8.0) / 1_000_000.0
+}
+
+data class DualNetworkState(
+    val wifi: NetworkInterfaceSnapshot = NetworkInterfaceSnapshot(NetworkInterfaceType.WIFI),
+    val cellular: NetworkInterfaceSnapshot = NetworkInterfaceSnapshot(NetworkInterfaceType.CELLULAR),
+    val speedHistoryBytesPerSec: List<Long> = emptyList()
+) {
+    val combinedBytesPerSec: Long
+        get() = (if (wifi.isUsable) wifi.currentBytesPerSec else 0L) +
+            (if (cellular.isUsable) cellular.currentBytesPerSec else 0L)
+
+    val combinedSpeedMbps: Double
+        get() = (combinedBytesPerSec * 8.0) / 1_000_000.0
+
+    val activeInterfaceCount: Int
+        get() = listOf(wifi, cellular).count { it.isUsable }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format("%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format("%.2f MB", mb)
+    val gb = mb / 1024.0
+    return String.format("%.2f GB", gb)
+}
+
+fun formatSpeed(bytesPerSec: Long): String {
+    val mbps = (bytesPerSec * 8.0) / 1_000_000.0
+    return when {
+        bytesPerSec <= 0L -> "0 KB/s"
+        mbps >= 1.0 -> String.format("%.2f Mbps", mbps)
+        else -> String.format("%.0f KB/s", bytesPerSec / 1024.0)
+    }
+}

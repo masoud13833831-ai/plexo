@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Plexo Android</string>
+    <string name="notification_channel_name">Plexo Bonding Proxy</string>
+    <string name="notification_channel_desc">Shows live combined Wi-Fi and Cellular speed while the local proxy or downloader is active.</string>
+    <string name="action_stop">Stop</string>
+</resources>
