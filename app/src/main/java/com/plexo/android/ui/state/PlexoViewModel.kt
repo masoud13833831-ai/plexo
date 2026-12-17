@@ -31,6 +31,7 @@ class PlexoViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> = app.settingsRepository.settingsFlow
         .onEach { updated ->
             app.proxy.updateSettings(updated)
+            app.downloadEngine.updateSettings(updated)
         }
         .stateIn(
             scope = viewModelScope,
@@ -55,43 +56,70 @@ class PlexoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateBalancingMode(mode: BalancingMode) {
+        val next = settings.value.copy(balancingMode = mode)
+        app.proxy.updateSettings(next)
+        app.downloadEngine.updateSettings(next)
+        app.scheduler.reset()
         viewModelScope.launch {
             app.settingsRepository.updateBalancingMode(mode)
-            app.scheduler.reset()
         }
     }
 
     fun updateWifiWeight(weightPercent: Int) {
+        val clamped = weightPercent.coerceIn(0, 100)
+        // Automatically switch to WEIGHTED mode when user explicitly adjusts the split ratio
+        val next = settings.value.copy(
+            wifiWeightPercent = clamped,
+            balancingMode = BalancingMode.WEIGHTED
+        )
+        app.proxy.updateSettings(next)
+        app.downloadEngine.updateSettings(next)
+        app.scheduler.reset()
         viewModelScope.launch {
-            app.settingsRepository.updateWifiWeight(weightPercent)
+            app.settingsRepository.updateWifiWeight(clamped)
+            app.settingsRepository.updateBalancingMode(BalancingMode.WEIGHTED)
         }
     }
 
     fun updateProxyPort(port: Int) {
+        val clamped = port.coerceIn(1024, 65535)
+        val next = settings.value.copy(proxyPort = clamped)
+        app.proxy.updateSettings(next)
         viewModelScope.launch {
-            app.settingsRepository.updateProxyPort(port)
+            app.settingsRepository.updateProxyPort(clamped)
         }
     }
 
     fun updateParallelStreams(streams: Int) {
+        val clamped = streams.coerceIn(1, 16)
+        val next = settings.value.copy(parallelStreams = clamped)
+        app.downloadEngine.updateSettings(next)
         viewModelScope.launch {
-            app.settingsRepository.updateParallelStreams(streams)
+            app.settingsRepository.updateParallelStreams(clamped)
         }
     }
 
     fun updateChunkSizeKb(chunkSizeKb: Int) {
+        val clamped = chunkSizeKb.coerceIn(128, 8192)
+        val next = settings.value.copy(chunkSizeKb = clamped)
+        app.downloadEngine.updateSettings(next)
         viewModelScope.launch {
-            app.settingsRepository.updateChunkSizeKb(chunkSizeKb)
+            app.settingsRepository.updateChunkSizeKb(clamped)
         }
     }
 
     fun updateAutoFailover(enabled: Boolean) {
+        val next = settings.value.copy(autoFailover = enabled)
+        app.proxy.updateSettings(next)
+        app.downloadEngine.updateSettings(next)
         viewModelScope.launch {
             app.settingsRepository.updateAutoFailover(enabled)
         }
     }
 
     fun updateTailRacing(enabled: Boolean) {
+        val next = settings.value.copy(enableTailRacing = enabled)
+        app.downloadEngine.updateSettings(next)
         viewModelScope.launch {
             app.settingsRepository.updateTailRacing(enabled)
         }

@@ -39,15 +39,9 @@ import kotlin.math.max
 /**
  * Multi-network parallel HTTP/HTTPS downloader.
  *
- * Pulls chunks from a shared queue across Wi-Fi and Cellular sockets bound directly
- * to their Android Network handles via DualNetworkController.openBoundConnection(...).
- *
- * Features ported from Plexo:
- * - Dynamic shared chunk queue (faster interface naturally pulls more chunks)
- * - Graceful single-stream fallback when Range requests aren't supported
- * - Automatic retry on the alternate interface if a chunk fails or a link drops
- * - Tail-racing (hedging) slow chunks on idle workers near completion
- * - Pause / Resume (preserving already-completed chunks) and Cancel
+ * Reads live [activeSettings] on every chunk claim and retry so changes to
+ * Wi-Fi/Cellular weight ratio, balancing mode, auto-failover, and tail-racing
+ * apply IMMEDIATELY without restarting the app or download.
  */
 class ParallelDownloadEngine(
     private val context: Context,
@@ -57,6 +51,9 @@ class ParallelDownloadEngine(
 ) {
     private val _taskState = MutableStateFlow(DownloadTaskState())
     val taskState: StateFlow<DownloadTaskState> = _taskState.asStateFlow()
+
+    @Volatile
+    private var activeSettings: AppSettings = AppSettings()
 
     private var downloadJob: Job? = null
     private var speedTickerJob: Job? = null
@@ -69,7 +66,22 @@ class ParallelDownloadEngine(
     private val cellBytes = AtomicLong(0L)
     private val intervalBytes = AtomicLong(0L)
 
+    /**
+     * Pushes updated settings live into any running download and resets the
+     * scheduler accumulator whenever the balancing mode or weight split changes.
+     */
+    fun updateSettings(settings: AppSettings) {
+        val prev = activeSettings
+        activeSettings = settings
+        if (prev.balancingMode != settings.balancingMode ||
+            prev.wifiWeightPercent != settings.wifiWeightPercent
+        ) {
+            scheduler.reset()
+        }
+    }
+
     fun startOrResume(url: String, settings: AppSettings) {
+        updateSettings(settings)
         val trimmed = url.trim()
         if (trimmed.isEmpty()) return
 
@@ -88,13 +100,11 @@ class ParallelDownloadEngine(
                     runDownload(
                         url = trimmed,
                         targetFile = File(current.outputPath!!),
-                        initialChunks = current.chunks,
                         supportsRange = current.supportsRange,
-                        totalBytes = current.totalBytes,
-                        settings = settings
+                        totalBytes = current.totalBytes
                     )
                 } else {
-                    startFreshDownload(trimmed, settings)
+                    startFreshDownload(trimmed)
                 }
             } catch (_: CancellationException) {
                 if (isPaused.get()) {
@@ -131,7 +141,9 @@ class ParallelDownloadEngine(
         _taskState.value = DownloadTaskState(status = DownloadStatus.CANCELLED)
     }
 
-    private suspend fun startFreshDownload(urlString: String, settings: AppSettings) {
+    private suspend fun startFreshDownload(urlString: String) {
+        val snapshotSettings = activeSettings
+        scheduler.reset()
         completedChunks.clear()
         activeHedgeChunks.clear()
         wifiBytes.set(0L)
@@ -143,7 +155,7 @@ class ParallelDownloadEngine(
             status = DownloadStatus.PROBING
         )
 
-        val probe = probeServer(urlString, settings)
+        val probe = probeServer(urlString, snapshotSettings)
         val fileName = RangeChunkPlanner.deriveFileName(urlString, probe.contentDisposition)
         val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         downloadsDir.mkdirs()
@@ -152,11 +164,10 @@ class ParallelDownloadEngine(
         val chunks = RangeChunkPlanner.planChunks(
             contentLength = probe.contentLength,
             supportsRange = probe.supportsRange,
-            preferredChunkSizeBytes = settings.chunkSizeKb * 1024L,
-            maxParallelStreams = settings.parallelStreams
+            preferredChunkSizeBytes = snapshotSettings.chunkSizeKb * 1024L,
+            maxParallelStreams = snapshotSettings.parallelStreams
         )
 
-        // Pre-allocate file size when known for clean positional FileChannel writes
         if (probe.contentLength > 0L) {
             RandomAccessFile(outputFile, "rw").use { raf ->
                 raf.setLength(probe.contentLength)
@@ -176,10 +187,8 @@ class ParallelDownloadEngine(
         runDownload(
             url = urlString,
             targetFile = outputFile,
-            initialChunks = chunks,
             supportsRange = probe.supportsRange,
-            totalBytes = probe.contentLength,
-            settings = settings
+            totalBytes = probe.contentLength
         )
     }
 
@@ -194,7 +203,6 @@ class ParallelDownloadEngine(
         val iface = scheduler.pickInterface(networkController.state.value, settings)
             ?: throw IOException("No active Wi-Fi or Cellular network available")
 
-        // Try HEAD first
         val headConn = (networkController.openBoundConnection(iface, url) as HttpURLConnection).apply {
             requestMethod = "HEAD"
             connectTimeout = 8_000
@@ -217,7 +225,6 @@ class ParallelDownloadEngine(
             headConn.disconnect()
         }
 
-        // Fallback: GET with Range: bytes=0-0 (handles servers that reject HEAD)
         val rangeConn = (networkController.openBoundConnection(iface, url) as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("Range", "bytes=0-0")
@@ -248,15 +255,13 @@ class ParallelDownloadEngine(
     private suspend fun runDownload(
         url: String,
         targetFile: File,
-        initialChunks: List<DownloadChunk>,
         supportsRange: Boolean,
-        totalBytes: Long,
-        settings: AppSettings
+        totalBytes: Long
     ) {
         _taskState.update { it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) }
         startSpeedTicker()
 
-        val workerCount = if (supportsRange) settings.parallelStreams.coerceIn(1, 16) else 1
+        val workerCount = if (supportsRange) activeSettings.parallelStreams.coerceIn(1, 16) else 1
         val raf = RandomAccessFile(targetFile, "rw")
         val channel: FileChannel = raf.channel
 
@@ -264,7 +269,7 @@ class ParallelDownloadEngine(
             coroutineScope {
                 val jobs = (0 until workerCount).map {
                     async(Dispatchers.IO) {
-                        workerLoop(url, channel, supportsRange, settings)
+                        workerLoop(url, channel, supportsRange)
                     }
                 }
                 jobs.awaitAll()
@@ -301,11 +306,12 @@ class ParallelDownloadEngine(
     private suspend fun workerLoop(
         url: String,
         channel: FileChannel,
-        supportsRange: Boolean,
-        settings: AppSettings
+        supportsRange: Boolean
     ) {
         while (scope.isActive && !isPaused.get()) {
-            val nextWork = claimNextChunk(enableTailRacing = settings.enableTailRacing) ?: break
+            // Read LIVE settings on every chunk claimed so slider/mode changes apply immediately
+            val liveSettings = activeSettings
+            val nextWork = claimNextChunk(enableTailRacing = liveSettings.enableTailRacing) ?: break
             val (chunk, isHedge) = nextWork
             val maxAttempts = 4
             var attempt = 0
@@ -318,13 +324,14 @@ class ParallelDownloadEngine(
                     break
                 }
 
+                val attemptSettings = activeSettings
                 val iface = scheduler.pickInterface(
                     state = networkController.state.value,
-                    settings = settings,
-                    exclude = if (attempt > 0 && settings.autoFailover) lastFailedIface else null
+                    settings = attemptSettings,
+                    exclude = if (attempt > 0 && attemptSettings.autoFailover) lastFailedIface else null
                 ) ?: scheduler.pickInterface(
                     state = networkController.state.value,
-                    settings = settings,
+                    settings = attemptSettings,
                     exclude = null
                 )
 
@@ -437,7 +444,6 @@ class ParallelDownloadEngine(
                 while (true) {
                     if (isPaused.get()) throw CancellationException("Paused")
                     if (completedChunks.contains(chunk.index)) {
-                        // Another worker (or hedged race) finished this chunk first
                         return
                     }
                     val read = input.read(buffer)

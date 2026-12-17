@@ -44,11 +44,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.plexo.android.data.model.BalancingMode
 import com.plexo.android.data.model.ChunkStatus
 import com.plexo.android.data.model.DownloadStatus
 import com.plexo.android.data.model.NetworkInterfaceType
 import com.plexo.android.data.model.formatBytes
 import com.plexo.android.data.model.formatSpeed
+import com.plexo.android.ui.components.SpeedEquationBar
 import com.plexo.android.ui.state.PlexoViewModel
 import com.plexo.android.ui.theme.CellularViolet
 import com.plexo.android.ui.theme.CombinedEmerald
@@ -60,8 +62,17 @@ import com.plexo.android.ui.theme.WifiCyan
 @Composable
 fun DownloaderScreen(viewModel: PlexoViewModel) {
     val task by viewModel.downloadState.collectAsStateWithLifecycle()
+    val netState by viewModel.networkState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     var urlInput by rememberSaveable { mutableStateOf("") }
+
+    val targetLabel = when (settings.balancingMode) {
+        BalancingMode.WEIGHTED -> "Target: ${settings.wifiWeightPercent}% Wi-Fi / ${settings.cellularWeightPercent}% Data"
+        BalancingMode.ROUND_ROBIN -> "Target: 50% Wi-Fi / 50% Data (Round-Robin)"
+        BalancingMode.AUTO_SPEED -> "Target: Auto-Speed (dynamic)"
+        BalancingMode.WIFI_ONLY -> "Target: 100% Wi-Fi"
+        BalancingMode.CELLULAR_ONLY -> "Target: 100% Data"
+    }
 
     Column(
         modifier = Modifier
@@ -76,10 +87,21 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                 style = MaterialTheme.typography.headlineMedium
             )
             Text(
-                text = "Splits HTTP Range files across Wi-Fi & Cellular (${settings.parallelStreams} streams)",
+                text = "$targetLabel • ${settings.parallelStreams} streams",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        // Compact live speed equation strip
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Box(modifier = Modifier.padding(12.dp)) {
+                SpeedEquationBar(netState = netState, compact = true)
+            }
         }
 
         // URL Input
@@ -210,7 +232,31 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                         )
                     }
 
-                    // Per-network share breakdown
+                    // Target vs Actual ratio comparison
+                    val actualWifiPct = (task.wifiShareFraction * 100).toInt()
+                    val actualCellPct = if (task.downloadedBytes > 0L) 100 - actualWifiPct else 0
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = targetLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Actual: $actualWifiPct% / $actualCellPct%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CombinedEmerald
+                        )
+                    }
+
+                    // Per-network share breakdown bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -242,11 +288,11 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
                     ) {
                         LegendDot(
                             color = WifiCyan,
-                            label = "Wi-Fi ${formatBytes(task.wifiBytes)} (${(task.wifiShareFraction * 100).toInt()}%)"
+                            label = "Wi-Fi ${formatBytes(task.wifiBytes)} ($actualWifiPct%)"
                         )
                         LegendDot(
                             color = CellularViolet,
-                            label = "Cell ${formatBytes(task.cellularBytes)} (${(task.cellularShareFraction * 100).toInt()}%)"
+                            label = "Cell ${formatBytes(task.cellularBytes)} ($actualCellPct%)"
                         )
                     }
 
@@ -260,8 +306,10 @@ fun DownloaderScreen(viewModel: PlexoViewModel) {
 
                     // Per-chunk visual map
                     if (task.chunks.isNotEmpty()) {
+                        val doneWifi = task.chunks.count { it.completedByInterface == NetworkInterfaceType.WIFI }
+                        val doneCell = task.chunks.count { it.completedByInterface == NetworkInterfaceType.CELLULAR }
                         Text(
-                            text = "Chunk Map (${task.chunks.count { it.status == ChunkStatus.COMPLETED || it.status == ChunkStatus.HEDGED_WINNER }}/${task.chunks.size})",
+                            text = "Chunk Map (${doneWifi + doneCell}/${task.chunks.size}) • Wi-Fi: $doneWifi, Cell: $doneCell",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

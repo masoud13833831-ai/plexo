@@ -7,7 +7,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.plexo.android.data.model.DualNetworkState
-import com.plexo.android.data.model.NetworkInterfaceSnapshot
 import com.plexo.android.data.model.NetworkInterfaceType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -106,13 +105,16 @@ class DualNetworkController(
                         activeConnections = cellActiveConns.get(),
                         latencyMs = cellLatencyMs.get()
                     )
-                    val combined = (if (updatedWifi.isUsable) wifiBps else 0L) +
-                        (if (updatedCell.isUsable) cellBps else 0L)
-                    val nextHistory = (current.speedHistoryBytesPerSec + combined).takeLast(40)
+                    val effectiveWifi = if (updatedWifi.isUsable) wifiBps else 0L
+                    val effectiveCell = if (updatedCell.isUsable) cellBps else 0L
+                    val combined = effectiveWifi + effectiveCell
+
                     current.copy(
                         wifi = updatedWifi,
                         cellular = updatedCell,
-                        speedHistoryBytesPerSec = nextHistory
+                        speedHistoryBytesPerSec = (current.speedHistoryBytesPerSec + combined).takeLast(40),
+                        wifiSpeedHistoryBytesPerSec = (current.wifiSpeedHistoryBytesPerSec + effectiveWifi).takeLast(40),
+                        cellularSpeedHistoryBytesPerSec = (current.cellularSpeedHistoryBytesPerSec + effectiveCell).takeLast(40)
                     )
                 }
             }
@@ -172,7 +174,13 @@ class DualNetworkController(
         cellIntervalBytes.set(0L)
         wifiPeakBps.set(0L)
         cellPeakBps.set(0L)
-        _state.update { it.copy(speedHistoryBytesPerSec = emptyList()) }
+        _state.update {
+            it.copy(
+                speedHistoryBytesPerSec = emptyList(),
+                wifiSpeedHistoryBytesPerSec = emptyList(),
+                cellularSpeedHistoryBytesPerSec = emptyList()
+            )
+        }
     }
 
     fun getNetworkHandle(type: NetworkInterfaceType): Network? = networks[type]
@@ -193,7 +201,6 @@ class DualNetworkController(
         val startMs = System.currentTimeMillis()
         val socket = network.socketFactory.createSocket()
         return try {
-            // Double-bind explicitly to ensure routing table stays locked to this interface
             network.bindSocket(socket)
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(host, port), connectTimeoutMs)

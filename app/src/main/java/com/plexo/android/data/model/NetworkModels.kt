@@ -38,7 +38,9 @@ data class NetworkInterfaceSnapshot(
 data class DualNetworkState(
     val wifi: NetworkInterfaceSnapshot = NetworkInterfaceSnapshot(NetworkInterfaceType.WIFI),
     val cellular: NetworkInterfaceSnapshot = NetworkInterfaceSnapshot(NetworkInterfaceType.CELLULAR),
-    val speedHistoryBytesPerSec: List<Long> = emptyList()
+    val speedHistoryBytesPerSec: List<Long> = emptyList(),
+    val wifiSpeedHistoryBytesPerSec: List<Long> = emptyList(),
+    val cellularSpeedHistoryBytesPerSec: List<Long> = emptyList()
 ) {
     val combinedBytesPerSec: Long
         get() = (if (wifi.isUsable) wifi.currentBytesPerSec else 0L) +
@@ -46,6 +48,22 @@ data class DualNetworkState(
 
     val combinedSpeedMbps: Double
         get() = (combinedBytesPerSec * 8.0) / 1_000_000.0
+
+    val wifiLiveShareFraction: Float
+        get() {
+            val total = combinedBytesPerSec
+            if (total <= 0L) return 0f
+            val w = if (wifi.isUsable) wifi.currentBytesPerSec else 0L
+            return (w.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+
+    val cellularLiveShareFraction: Float
+        get() {
+            val total = combinedBytesPerSec
+            if (total <= 0L) return 0f
+            val c = if (cellular.isUsable) cellular.currentBytesPerSec else 0L
+            return (c.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
 
     val activeInterfaceCount: Int
         get() = listOf(wifi, cellular).count { it.isUsable }

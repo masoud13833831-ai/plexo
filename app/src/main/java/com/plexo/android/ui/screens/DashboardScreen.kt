@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -45,12 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -61,12 +55,13 @@ import com.plexo.android.data.model.NetworkInterfaceSnapshot
 import com.plexo.android.data.model.NetworkInterfaceType
 import com.plexo.android.data.model.formatBytes
 import com.plexo.android.data.model.formatSpeed
+import com.plexo.android.ui.components.DualSpeedHistoryChart
+import com.plexo.android.ui.components.SpeedEquationBar
 import com.plexo.android.ui.state.PlexoViewModel
 import com.plexo.android.ui.theme.CellularViolet
 import com.plexo.android.ui.theme.CombinedEmerald
 import com.plexo.android.ui.theme.ErrorRose
 import com.plexo.android.ui.theme.WifiCyan
-import kotlin.math.max
 
 @Composable
 fun DashboardScreen(viewModel: PlexoViewModel) {
@@ -107,20 +102,23 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
             }
         }
 
-        // Combined Speed KPI Card + Sparkline
+        // Combined Speed KPI Card + Visual Equation + Dual-Line Chart
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "COMBINED THROUGHPUT",
+                        text = "LIVE SPEED COMPARISON",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -130,27 +128,26 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                     )
                 }
 
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = formatSpeed(netState.combinedBytesPerSec),
-                    style = MaterialTheme.typography.displaySmall,
-                    color = CombinedEmerald
-                )
+                // Visual equation: [Wi-Fi] + [Cellular] = [Total] + stacked bar
+                SpeedEquationBar(netState = netState, compact = false)
 
                 val totalBytes = netState.wifi.totalBytesTransferred + netState.cellular.totalBytesTransferred
+                val modeDetail = if (settings.balancingMode == BalancingMode.WEIGHTED) {
+                    "Weighted (${settings.wifiWeightPercent}% / ${settings.cellularWeightPercent}%)"
+                } else {
+                    settings.balancingMode.shortLabel
+                }
                 Text(
-                    text = "Session total: ${formatBytes(totalBytes)}  •  Mode: ${settings.balancingMode.shortLabel}",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Session total: ${formatBytes(totalBytes)}  •  Mode: $modeDetail",
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                Spacer(Modifier.height(14.dp))
-                ThroughputSparkline(
-                    samples = netState.speedHistoryBytesPerSec,
-                    accent = CombinedEmerald,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
+                // Dual-line / stacked area chart for Wi-Fi, Cellular, Combined
+                DualSpeedHistoryChart(
+                    wifiSamples = netState.wifiSpeedHistoryBytesPerSec,
+                    cellSamples = netState.cellularSpeedHistoryBytesPerSec,
+                    combinedSamples = netState.speedHistoryBytesPerSec
                 )
             }
         }
@@ -211,23 +208,15 @@ fun DashboardScreen(viewModel: PlexoViewModel) {
                 modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Local Bonding Proxy",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = "HTTP CONNECT & SOCKS5 • Dispatches concurrent connections across Wi-Fi & Cellular",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+                Text(
+                    text = "Local Bonding Proxy",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "HTTP CONNECT & SOCKS5 • Dispatches concurrent connections across Wi-Fi & Cellular",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 val proxyAddress = "127.0.0.1:${settings.proxyPort}"
                 Row(
@@ -401,61 +390,6 @@ private fun StatusPill(label: String, color: Color) {
             style = MaterialTheme.typography.labelSmall,
             color = color,
             fontWeight = FontWeight.Bold
-        )
-    }
-}
-
-@Composable
-private fun ThroughputSparkline(
-    samples: List<Long>,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        if (samples.size < 2) {
-            drawLine(
-                color = accent.copy(alpha = 0.35f),
-                start = Offset(0f, h - 4f),
-                end = Offset(w, h - 4f),
-                strokeWidth = 3f
-            )
-            return@Canvas
-        }
-
-        val maxVal = max(1L, samples.maxOrNull() ?: 1L).toFloat()
-        val stepX = w / (samples.size - 1).toFloat()
-
-        val linePath = Path()
-        val fillPath = Path()
-
-        samples.forEachIndexed { i, value ->
-            val x = i * stepX
-            val normalized = (value.toFloat() / maxVal).coerceIn(0f, 1f)
-            val y = h - (normalized * (h - 8f)) - 4f
-            if (i == 0) {
-                linePath.moveTo(x, y)
-                fillPath.moveTo(x, h)
-                fillPath.lineTo(x, y)
-            } else {
-                linePath.lineTo(x, y)
-                fillPath.lineTo(x, y)
-            }
-        }
-        fillPath.lineTo(w, h)
-        fillPath.close()
-
-        drawPath(
-            path = fillPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(accent.copy(alpha = 0.30f), Color.Transparent)
-            )
-        )
-        drawPath(
-            path = linePath,
-            color = accent,
-            style = Stroke(width = 3.5f, cap = StrokeCap.Round)
         )
     }
 }

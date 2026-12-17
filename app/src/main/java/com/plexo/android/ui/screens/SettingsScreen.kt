@@ -22,7 +22,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.plexo.android.core.vpn.OptionalBondingVpnNote
+import com.plexo.android.data.model.BalancingMode
 import com.plexo.android.data.model.ThemeMode
 import com.plexo.android.ui.state.PlexoViewModel
 import com.plexo.android.ui.theme.CellularViolet
@@ -43,6 +46,14 @@ import kotlin.math.roundToInt
 fun SettingsScreen(viewModel: PlexoViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     var portDraft by remember(settings.proxyPort) { mutableStateOf(settings.proxyPort.toString()) }
+    var sliderWifiWeight by remember { mutableFloatStateOf(settings.wifiWeightPercent.toFloat()) }
+
+    LaunchedEffect(settings.wifiWeightPercent) {
+        sliderWifiWeight = settings.wifiWeightPercent.toFloat()
+    }
+
+    val previewWifi = sliderWifiWeight.roundToInt().coerceIn(0, 100)
+    val previewCell = 100 - previewWifi
 
     Column(
         modifier = Modifier
@@ -72,21 +83,36 @@ fun SettingsScreen(viewModel: PlexoViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Wi-Fi ${settings.wifiWeightPercent}%",
+                        text = "Wi-Fi $previewWifi%",
                         color = WifiCyan,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Cellular ${settings.cellularWeightPercent}%",
+                        text = "Cellular $previewCell%",
                         color = CellularViolet,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 Slider(
-                    value = settings.wifiWeightPercent.toFloat(),
-                    onValueChange = { viewModel.updateWifiWeight(it.roundToInt()) },
+                    value = sliderWifiWeight,
+                    onValueChange = { value ->
+                        val snapped = value.roundToInt().coerceIn(0, 100)
+                        sliderWifiWeight = snapped.toFloat()
+                    },
+                    onValueChangeFinished = {
+                        viewModel.updateWifiWeight(sliderWifiWeight.roundToInt())
+                    },
                     valueRange = 0f..100f,
                     steps = 19
+                )
+                Text(
+                    text = if (settings.balancingMode == BalancingMode.WEIGHTED) {
+                        "Active immediately on Proxy & Downloader (Weighted mode)"
+                    } else {
+                        "Moving this slider automatically switches to Weighted mode"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
